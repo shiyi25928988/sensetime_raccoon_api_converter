@@ -1,0 +1,455 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小浣熊反代 · 管理面板</title>
+<style>
+:root{
+  --bg:#0f1115; --panel:#171a21; --panel2:#1d212a; --line:#272c36;
+  --fg:#e6e9ef; --muted:#98a2b3; --accent:#4f8cff; --ok:#2ecc71;
+  --warn:#f5a524; --err:#ef4444;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Arial,"PingFang SC","Microsoft YaHei",sans-serif}
+header{position:sticky;top:0;z-index:10;background:rgba(15,17,21,.97);border-bottom:1px solid var(--line);padding:14px 20px;display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+h1{font-size:16px;margin:0;font-weight:600;letter-spacing:.3px}
+h2{font-size:14px;margin:0 0 12px;font-weight:600}
+.wrap{max-width:1220px;margin:0 auto;padding:20px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:16px;margin-bottom:16px}
+.bar{display:flex;flex-wrap:wrap;gap:18px;align-items:center}
+.stat{font-size:12px;color:var(--muted)}
+.stat b{display:block;font-size:17px;color:var(--fg);font-weight:600;margin-top:2px}
+.badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;border:1px solid var(--line);color:var(--muted);background:var(--panel2)}
+.badge.ok{color:var(--ok);border-color:rgba(46,204,113,.4)}
+.badge.warn{color:var(--warn);border-color:rgba(245,165,36,.4)}
+.badge.err{color:var(--err);border-color:rgba(239,68,68,.4)}
+.badge.acc{color:var(--accent);border-color:rgba(79,140,255,.45)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:9px 8px;border-bottom:1px solid var(--line);vertical-align:middle}
+th{color:var(--muted);font-weight:500;font-size:12px;letter-spacing:.4px}
+tbody tr:hover{background:var(--panel2)}
+.scroll{overflow-x:auto}
+button{background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:6px 12px;font-size:13px;cursor:pointer;font-family:inherit}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+button.danger:hover{border-color:var(--err);color:var(--err)}
+input{background:var(--bg);color:var(--fg);border:1px solid var(--line);border-radius:7px;padding:7px 10px;font-size:13px;font-family:inherit;max-width:100%}
+label{display:block;font-size:12px;color:var(--muted);margin-bottom:4px}
+.row{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}
+.grow{flex:1;min-width:220px}
+.msg{margin-top:10px;font-size:13px;min-height:18px}
+.msg.ok{color:var(--ok)} .msg.err{color:var(--err)}
+.hint{color:var(--muted);font-size:12px;margin:6px 0 0}
+.err-banner{background:rgba(239,68,68,.12);border:1px solid rgba(239,68,68,.35);color:#fca5a5;padding:9px 12px;border-radius:8px;margin-bottom:14px;display:none}
+code{background:var(--panel2);padding:1px 5px;border-radius:4px;font-size:12px}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line);margin-bottom:16px;position:sticky;top:57px;background:var(--bg);z-index:9}
+.tab{background:none;border:none;border-bottom:2px solid transparent;border-radius:0;padding:10px 16px;color:var(--muted);font-size:14px}
+.tab:hover{color:var(--fg)}
+.tab.active{color:var(--fg);border-bottom-color:var(--accent)}
+.tabpane{display:none}
+.tabpane.active{display:block}
+.kv{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px}
+.kv-item{background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:12px}
+.kv-item .copyrow{margin-top:2px}
+.copyrow{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.copyrow code{flex:1;min-width:190px;word-break:break-all;background:var(--bg);padding:6px 8px;border-radius:6px;display:block}
+pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;font-size:12px;line-height:1.7;margin:0;white-space:pre-wrap;word-break:break-all}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{background:var(--panel2);border:1px solid var(--line);border-radius:99px;padding:4px 11px;font-size:12px}
+.sub{margin:0 0 10px;color:var(--muted);font-size:12px}
+</style>
+</head>
+<body>
+<header>
+  <h1>小浣熊反代 · 管理面板</h1>
+  <span class="badge" id="badgeSel">当前账号：-</span>
+  <span class="badge" id="badgeStrategy">策略：-</span>
+  <span class="badge" id="badgeModels">模型：-</span>
+  <span style="flex:1"></span>
+  <button id="btnRefresh">刷新</button>
+</header>
+<div class="wrap">
+  <div class="err-banner" id="errBanner"></div>
+
+  <div class="tabs" id="tabs">
+    <button class="tab active" data-tab="tabAccounts">账号与状态</button>
+    <button class="tab" data-tab="tabApi">API 配置</button>
+  </div>
+
+  <div class="tabpane active" id="tabAccounts">
+    <div class="card"><div class="bar" id="statBar"></div></div>
+
+    <div class="card">
+      <h2>导入认证配置（支持多份 JSON 一次导入）</h2>
+      <div class="row">
+        <div class="grow">
+          <label>选择 JSON 文件（可多选）</label>
+          <input type="file" id="fileInput" accept=".json,application/json" multiple>
+        </div>
+        <div class="grow">
+          <label>或直接粘贴 JSON 内容</label>
+          <input type="text" id="pasteInput" placeholder='{"phone":"...","authorization":{"access_token":"..."}}'>
+        </div>
+        <button class="primary" id="btnImport">导入</button>
+        <button id="btnScan">扫描目录</button>
+      </div>
+      <p class="hint">导入后账号写入账号池；用「切换」按钮手动指定当前使用的账号。</p>
+      <div class="msg" id="importMsg"></div>
+    </div>
+
+    <div class="card">
+      <h2>账号池</h2>
+      <div class="scroll">
+        <table>
+          <thead><tr>
+            <th>账号</th><th>手机号</th><th>状态</th><th>Token</th><th>有效期</th>
+            <th>积分</th><th>来源</th><th>最近错误</th><th>操作</th>
+          </tr></thead>
+          <tbody id="accBody"><tr><td colspan="9" style="color:var(--muted)">加载中…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>模型目录</h2>
+      <div class="scroll"><table><thead><tr><th>ID</th><th>显示名</th><th>描述</th><th>计费</th></tr></thead><tbody id="modelBody"></tbody></table></div>
+    </div>
+
+    <div class="card">
+      <h2>每日签到</h2>
+      <div class="scroll"><table><thead><tr><th>账号</th><th>今日</th><th>积分</th><th>最近消息</th><th>最近错误</th></tr></thead><tbody id="checkinBody"></tbody></table></div>
+    </div>
+
+    <div class="card">
+      <h2>最近请求</h2>
+      <div class="scroll"><table><thead><tr><th>时间</th><th>模型</th><th>账号</th><th>状态</th><th>流式</th><th>耗时</th><th>token</th><th>错误</th></tr></thead><tbody id="reqBody"></tbody></table></div>
+    </div>
+  </div>
+
+  <div class="tabpane" id="tabApi">
+    <div class="card">
+      <h2>接入地址与凭据</h2>
+      <p class="sub">把下面的地址和 Token 填进你的客户端（Cherry Studio、NextChat、Claude Code、OpenAI SDK 等）即可使用。</p>
+      <div class="kv">
+        <div class="kv-item">
+          <label>Base URL（OpenAI 兼容）</label>
+          <div class="copyrow"><code id="cfgBase">-</code><button data-copy="base_url">复制</button></div>
+          <p class="hint">OpenAI SDK / Cherry Studio / NextChat 填这个，末尾不要加 <code>/chat/completions</code>。</p>
+        </div>
+        <div class="kv-item">
+          <label>Base URL（Anthropic 兼容）</label>
+          <div class="copyrow"><code id="cfgRoot">-</code><button data-copy="root_url">复制</button></div>
+          <p class="hint">Claude Code 用 <code>ANTHROPIC_BASE_URL</code>；请求会自动转到 <code>/v1/messages</code>。</p>
+        </div>
+        <div class="kv-item">
+          <label>Messages 完整地址</label>
+          <div class="copyrow"><code id="cfgMessages">-</code><button data-copy="messages_url">复制</button></div>
+        </div>
+        <div class="kv-item">
+          <label>API Key（Token）</label>
+          <div class="copyrow">
+            <code id="cfgKey">-</code>
+            <button id="btnEye" style="display:none">显示</button>
+            <button data-copy="api_key">复制</button>
+            <button id="btnGen" class="primary">生成 API Key</button>
+            <button id="btnOff" class="danger" style="display:none">关闭鉴权</button>
+          </div>
+          <p class="hint">两种头都支持：<code>Authorization: Bearer &lt;token&gt;</code> 与 <code>x-api-key: &lt;token&gt;</code>。生成后会写回 config.json，重启依然生效。</p>
+        </div>
+        <div class="kv-item">
+          <label>管理面板地址</label>
+          <div class="copyrow"><code id="cfgPanel">-</code><button data-copy="panel_url">复制</button></div>
+        </div>
+        <div class="kv-item">
+          <label>管理密钥（面板）</label>
+          <div class="copyrow"><code id="cfgAdminKey">-</code><button data-copy="admin_key">复制</button></div>
+          <p class="hint" id="cfgListen">-</p>
+        </div>
+      </div>
+      <div class="msg" id="apiMsg"></div>
+    </div>
+
+    <div class="card">
+      <h2>可用模型（点击复制模型名）</h2>
+      <div class="chips" id="cfgModels"><span style="color:var(--muted)">加载中…</span></div>
+    </div>
+
+    <div class="card">
+      <h2>接入示例</h2>
+      <p class="sub">复制下面任意一段就能在命令行里跑通。</p>
+      <p class="sub">OpenAI 兼容（curl）</p>
+      <pre id="snipOpenai">-</pre>
+      <p class="sub" style="margin-top:14px">Anthropic 兼容（curl）</p>
+      <pre id="snipAnthropic">-</pre>
+      <p class="sub" style="margin-top:14px">Claude Code / 环境变量</p>
+      <pre id="snipClaude">-</pre>
+      <p class="sub" style="margin-top:14px">OpenAI SDK（Python）</p>
+      <pre id="snipSdk">-</pre>
+    </div>
+
+    <div class="card">
+      <h2>接口清单</h2>
+      <div class="scroll"><table><thead><tr><th>方法</th><th>路径</th><th>说明</th></tr></thead><tbody id="cfgEndpoints"></tbody></table></div>
+    </div>
+  </div>
+</div>
+<script>
+const KEY = new URLSearchParams(location.search).get('key') || localStorage.getItem('xhx_admin_key') || '';
+if (KEY) localStorage.setItem('xhx_admin_key', KEY);
+function url(p){ return p + (p.includes('?') ? '&' : '?') + 'key=' + encodeURIComponent(KEY); }
+async function api(p, opts){
+  opts = opts || {};
+  opts.headers = Object.assign({'Content-Type':'application/json'}, opts.headers||{});
+  if (KEY) opts.headers['Authorization'] = 'Bearer ' + KEY;
+  const r = await fetch(url(p), opts);
+  const t = await r.text();
+  let d; try { d = t ? JSON.parse(t) : {}; } catch(e){ d = {raw:t}; }
+  if (!r.ok) throw new Error((d.error && d.error.message) || ('HTTP ' + r.status));
+  return d;
+}
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function num(v){ return (v===null||v===undefined)?'-':v; }
+function setText(id, v){ const el = document.getElementById(id); if (el) el.textContent = (v==null||v==='')?'-':v; }
+
+let CFG = null;
+let KEY_SHOWN = false;
+let ACTIVE_TAB = 'tabAccounts';
+
+function maskKey(k){
+  if(!k) return '';
+  if(k.length<=10) return '*'.repeat(k.length);
+  return k.slice(0,6) + '****' + k.slice(-4);
+}
+async function copyText(text, btn){
+  try{
+    if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); }
+    else {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.top = '-1000px';
+      document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+    }
+    if (btn) {
+      const old = btn.getAttribute('data-label') || btn.textContent;
+      btn.setAttribute('data-label', old);
+      btn.textContent = '已复制';
+      setTimeout(()=>{ btn.textContent = old; }, 1200);
+    }
+  }catch(e){ alert('复制失败，请手动选中复制'); }
+}
+
+async function loadApi(){
+  try{
+    CFG = await api('/admin/api/apiconf');
+    renderApi();
+  }catch(e){
+    setText('cfgBase', '读取失败：' + e.message);
+  }
+}
+
+function renderApi(){
+  if (!CFG) return;
+  setText('cfgBase', CFG.base_url);
+  setText('cfgRoot', CFG.root_url);
+  setText('cfgMessages', CFG.messages_url);
+  setText('cfgPanel', CFG.panel_url);
+  setText('cfgListen', '服务监听 ' + CFG.listen + '（对外地址 ' + CFG.host + ':' + CFG.port + '，版本 ' + CFG.version + '）');
+  const eye = document.getElementById('btnEye');
+  const gen = document.getElementById('btnGen');
+  const off = document.getElementById('btnOff');
+  if (CFG.api_key_enabled) {
+    setText('cfgKey', KEY_SHOWN ? CFG.api_key : maskKey(CFG.api_key));
+    eye.style.display = ''; eye.textContent = KEY_SHOWN ? '隐藏' : '显示';
+    gen.textContent = '重新生成';
+    off.style.display = '';
+  } else {
+    setText('cfgKey', '未启用（客户端可以不填 token 直接调用）');
+    eye.style.display = 'none';
+    gen.textContent = '生成 API Key';
+    off.style.display = 'none';
+  }
+  setText('cfgAdminKey', CFG.admin_key_enabled ? CFG.admin_key : '未设置（面板无需登录）');
+
+  const ms = CFG.models || [];
+  document.getElementById('cfgModels').innerHTML = ms.length
+    ? ms.map(m => '<button class="chip" data-model="'+esc(m.id)+'">'+esc(m.id)+(m.credits?(' · '+esc(m.credits)):'')+'</button>').join('')
+    : '<span style="color:var(--muted)">目录为空，先在「账号与状态」页签导入账号</span>';
+
+  document.getElementById('cfgEndpoints').innerHTML = (CFG.endpoints||[]).map(e =>
+    '<tr><td><span class="badge">'+esc(e.method)+'</span></td><td><code>'+esc(e.path)+'</code></td>'+
+    '<td style="color:var(--muted)">'+esc(e.desc)+'</td></tr>').join('');
+
+  const key = CFG.api_key_enabled ? CFG.api_key : '<你的 API Key>';
+  const model = CFG.default_model || (ms[0] ? ms[0].id : 'model-id');
+  setText('snipOpenai', 'curl ' + CFG.base_url + '/chat/completions -H "Content-Type: application/json" -H "Authorization: Bearer ' + key + '" -d \'{"model":"' + model + '","messages":[{"role":"user","content":"你好"}]}\'');
+  setText('snipAnthropic', 'curl ' + CFG.messages_url + ' -H "Content-Type: application/json" -H "x-api-key: ' + key + '" -H "anthropic-version: 2023-06-01" -d \'{"model":"' + model + '","max_tokens":1024,"messages":[{"role":"user","content":"你好"}]}\'');
+  setText('snipClaude', 'ANTHROPIC_BASE_URL=' + CFG.root_url + '\nANTHROPIC_AUTH_TOKEN=' + key);
+  setText('snipSdk', 'from openai import OpenAI\nclient = OpenAI(\n    base_url="' + CFG.base_url + '",\n    api_key="' + key + '",\n)\nclient.chat.completions.create(model="' + model + '", messages=[{"role":"user","content":"你好"}])');
+}
+
+async function load(){
+  try {
+    const [st, accs, models, checkin, reqs] = await Promise.all([
+      api('/admin/api/status'), api('/admin/api/accounts'),
+      api('/admin/api/models'), api('/admin/api/checkin'), api('/admin/api/requests?limit=50')
+    ]);
+    document.getElementById('errBanner').style.display='none';
+    document.getElementById('badgeSel').textContent = '当前账号：' + (st.selected || '（自动）');
+    document.getElementById('badgeStrategy').textContent = '策略：' + st.strategy;
+    document.getElementById('badgeModels').textContent = '模型：' + st.models.count + '（' + st.models.source + '）';
+    document.getElementById('statBar').innerHTML =
+      '<div class="stat">版本<b>'+esc(st.version)+'</b></div>' +
+      '<div class="stat">运行时长<b>'+esc(st.uptime_seconds)+'s</b></div>' +
+      '<div class="stat">账号（总/可用）<b>'+st.accounts.total+' / '+st.accounts.available+'</b></div>' +
+      '<div class="stat">冷却中<b>'+st.accounts.cooldown+'</b></div>' +
+      '<div class="stat">模型目录<b>'+st.models.count+'</b></div>' +
+      '<div class="stat">签到<b>'+(st.checkin.enabled? ('每日 '+st.checkin.time) : '未启用')+'</b></div>';
+
+    const tb = document.getElementById('accBody');
+    if (!accs.length) { tb.innerHTML = '<tr><td colspan="9" style="color:var(--muted)">暂无账号，请先导入认证 JSON</td></tr>'; }
+    else tb.innerHTML = accs.map(a => {
+      const state = !a.enabled ? '<span class="badge">已禁用</span>'
+        : (a.cooldown_until > Date.now() ? '<span class="badge warn">冷却中</span>'
+        : (a.expired ? '<span class="badge err">已过期</span>' : '<span class="badge ok">可用</span>'));
+      const act = a.active ? '<span class="badge acc">当前</span> ' : '';
+      return '<tr>' +
+        '<td>'+act+esc(a.name)+'<div style="color:var(--muted);font-size:11px">'+esc(a.id)+'</div></td>' +
+        '<td>'+esc(a.phone||'-')+'</td>' +
+        '<td>'+state+'</td>' +
+        '<td><code>'+esc(a.token_tail||'-')+'</code>'+(a.has_refresh_token?' <span class="badge">R</span>':'')+'</td>' +
+        '<td>'+(a.expires_at? esc(a.expires_in_seconds)+'s' : '-')+'</td>' +
+        '<td>'+(a.points && a.points.available_points!=null ? esc(a.points.available_points) : '-')+'</td>' +
+        '<td>'+esc(a.source||'-')+'</td>' +
+        '<td style="color:var(--err);max-width:220px">'+esc(a.last_error||'')+'</td>' +
+        '<td style="white-space:nowrap">' +
+          '<button data-act="'+(a.active?'unsel':'sel')+'" data-id="'+esc(a.id)+'">'+(a.active?'取消切换':'切换')+'</button> ' +
+          '<button data-act="test" data-id="'+esc(a.id)+'">测试</button> ' +
+          '<button data-act="toggle" data-id="'+esc(a.id)+'">'+(a.enabled?'禁用':'启用')+'</button> ' +
+          '<button class="danger" data-act="del" data-id="'+esc(a.id)+'">删除</button>' +
+        '</td></tr>';
+    }).join('');
+
+    document.getElementById('modelBody').innerHTML = (models.models||[]).map(m =>
+      '<tr><td><code>'+esc(m.id)+'</code></td><td>'+esc(m.display_name||'')+'</td>'+
+      '<td style="color:var(--muted);max-width:420px">'+esc(m.description||'')+'</td>'+
+      '<td>'+esc(m.credits||'-')+'</td></tr>').join('')
+      || '<tr><td colspan="4" style="color:var(--muted)">目录为空</td></tr>';
+
+    document.getElementById('checkinBody').innerHTML = (checkin||[]).map(c =>
+      '<tr><td>'+esc(c.name||c.id)+'</td>'+
+      '<td>'+(c.today ? (c.today.success?'<span class="badge ok">已签到</span>':'<span class="badge err">失败</span>') : '<span class="badge">未执行</span>')+'</td>'+
+      '<td>'+num(c.today?c.today.points:null)+'</td>'+
+      '<td style="max-width:260px">'+esc(c.last_msg||'-')+'</td>'+
+      '<td style="color:var(--err);max-width:260px">'+esc(c.last_error||'')+'</td></tr>').join('')
+      || '<tr><td colspan="5" style="color:var(--muted)">暂无数据</td></tr>';
+
+    document.getElementById('reqBody').innerHTML = (reqs||[]).map(r =>
+      '<tr><td>'+esc(r.time)+'</td><td><code>'+esc(r.client_model||'-')+'</code></td>'+
+      '<td>'+esc(r.account||'-')+'</td>'+
+      '<td>'+(r.status>=200&&r.status<300?'<span class="badge ok">'+r.status+'</span>':'<span class="badge err">'+r.status+'</span>')+'</td>'+
+      '<td>'+(r.stream?'流式':'-')+'</td><td>'+r.duration_ms+'ms</td>'+
+      '<td>'+r.prompt_tokens+'/'+r.completion_tokens+'</td>'+
+      '<td style="color:var(--err);max-width:240px">'+esc(r.error||'')+'</td></tr>').join('')
+      || '<tr><td colspan="8" style="color:var(--muted)">暂无请求</td></tr>';
+  } catch(e){
+    const b = document.getElementById('errBanner');
+    b.style.display='block'; b.textContent = '接口不可用：' + e.message;
+  }
+}
+
+function showTab(id){
+  ACTIVE_TAB = id;
+  document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
+  document.querySelectorAll('.tabpane').forEach(p => p.classList.toggle('active', p.id === id));
+  if (id === 'tabApi') loadApi(); else load();
+}
+document.getElementById('tabs').addEventListener('click', ev => {
+  const b = ev.target.closest('.tab'); if (!b) return;
+  showTab(b.dataset.tab);
+});
+
+document.getElementById('tabApi').addEventListener('click', ev => {
+  const cp = ev.target.closest('button[data-copy]');
+  if (cp) {
+    const field = cp.dataset.copy;
+    const val = CFG ? (CFG[field] || '') : '';
+    if (!val) { alert('当前没有可复制的内容'); return; }
+    copyText(val, cp);
+    return;
+  }
+  const chip = ev.target.closest('.chip');
+  if (chip) copyText(chip.dataset.model, chip);
+});
+document.getElementById('btnEye').addEventListener('click', () => { KEY_SHOWN = !KEY_SHOWN; renderApi(); });
+document.getElementById('btnGen').addEventListener('click', async () => {
+  const msg = document.getElementById('apiMsg');
+  if (!confirm('生成新的 API Key 会让旧 token 立即失效（没带 token 的调用会变成 401），确定吗？')) return;
+  try {
+    const r = await api('/admin/api/apikey', {method:'POST', body: JSON.stringify({action:'generate'})});
+    CFG.api_key = r.api_key; CFG.api_key_enabled = r.api_key_enabled; KEY_SHOWN = true;
+    renderApi();
+    msg.className = 'msg ok';
+    msg.textContent = '已生成新的 API Key' + (r.persisted ? '（已写入 config.json，重启仍生效）' : '（仅本次运行有效：未能写入配置文件）');
+  } catch(e){ msg.className='msg err'; msg.textContent='生成失败：'+e.message; }
+});
+document.getElementById('btnOff').addEventListener('click', async () => {
+  const msg = document.getElementById('apiMsg');
+  if (!confirm('关闭鉴权后，任何能访问本机端口的人都可以直接调用，确定吗？')) return;
+  try {
+    const r = await api('/admin/api/apikey', {method:'POST', body: JSON.stringify({action:'disable'})});
+    CFG.api_key = ''; CFG.api_key_enabled = false; KEY_SHOWN = false;
+    renderApi();
+    msg.className = 'msg ok';
+    msg.textContent = '已关闭客户端鉴权' + (r.persisted ? '（已写入 config.json）' : '');
+  } catch(e){ msg.className='msg err'; msg.textContent='操作失败：'+e.message; }
+});
+
+document.getElementById('accBody').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button'); if(!btn) return;
+  const id = btn.dataset.id, act = btn.dataset.act;
+  const msg = document.getElementById('importMsg');
+  try {
+    if (act === 'sel') { await api('/admin/api/accounts/select', {method:'POST', body: JSON.stringify({id})}); msg.className='msg ok'; msg.textContent='已切换到 '+id; }
+    else if (act === 'unsel') { await api('/admin/api/accounts/select', {method:'POST', body: JSON.stringify({id:null})}); msg.className='msg ok'; msg.textContent='已取消手动切换'; }
+    else if (act === 'test') { const r = await api('/admin/api/accounts/'+encodeURIComponent(id)+'/test', {method:'POST'}); msg.className = r.ok?'msg ok':'msg err'; msg.textContent = r.ok ? ('验证通过：上游 '+r.status+'，模型 '+r.models+' 个') : ('验证失败：'+r.error); }
+    else if (act === 'toggle') { const cur = (await api('/admin/api/accounts')).find(a=>a.id===id); await api('/admin/api/accounts/'+encodeURIComponent(id), {method:'PATCH', body: JSON.stringify({enabled: !cur.enabled})}); msg.className='msg ok'; msg.textContent='已更新 '+id; }
+    else if (act === 'del') { if(!confirm('确定删除账号 '+id+' 吗？')) return; await api('/admin/api/accounts/'+encodeURIComponent(id), {method:'DELETE'}); msg.className='msg ok'; msg.textContent='已删除 '+id; }
+  } catch(e){ msg.className='msg err'; msg.textContent='操作失败：'+e.message; }
+  load();
+});
+
+document.getElementById('btnImport').addEventListener('click', async () => {
+  const msg = document.getElementById('importMsg');
+  const files = document.getElementById('fileInput').files;
+  const paste = document.getElementById('pasteInput').value.trim();
+  try {
+    let res;
+    if (files && files.length) {
+      const fd = new FormData();
+      for (const f of files) fd.append('files', f, f.name);
+      const r = await fetch(url('/admin/api/accounts/import'), {method:'POST', headers: KEY?{'Authorization':'Bearer '+KEY}:{}, body: fd});
+      const d = await r.json();
+      if(!r.ok) throw new Error((d.error&&d.error.message)||('HTTP '+r.status));
+      res = d;
+    } else if (paste) {
+      res = await api('/admin/api/accounts/import_json', {method:'POST', body: JSON.stringify({content: paste, name:'pasted.json'})});
+    } else { msg.className='msg err'; msg.textContent='请先选择文件或粘贴 JSON'; return; }
+    msg.className='msg ok';
+    msg.textContent = '导入完成：新增 '+res.added+'，更新 '+res.updated+
+      (res.verified && res.verified.length ? ('；验证 ' + res.verified.map(v=>v.id+(v.ok?('✓ '+v.status):('✗ '+v.error))).join('，')) : '');
+    document.getElementById('fileInput').value=''; document.getElementById('pasteInput').value='';
+  } catch(e){ msg.className='msg err'; msg.textContent='导入失败：'+e.message; }
+  load();
+});
+document.getElementById('btnScan').addEventListener('click', async () => {
+  const msg = document.getElementById('importMsg');
+  try { const r = await api('/admin/api/accounts/scan', {method:'POST'}); msg.className='msg ok'; msg.textContent='扫描完成：导入 '+r.imported+' 个账号'; }
+  catch(e){ msg.className='msg err'; msg.textContent='扫描失败：'+e.message; }
+  load();
+});
+document.getElementById('btnRefresh').addEventListener('click', () => { if (ACTIVE_TAB === 'tabApi') loadApi(); else load(); });
+load();
+setInterval(() => { if (ACTIVE_TAB === 'tabApi') loadApi(); else load(); }, 5000);
+</script>
+</body>
+</html>

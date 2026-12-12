@@ -1,0 +1,33 @@
+[package]
+name = "xhx2api-rs"
+version = "0.1.0"
+edition = "2021"
+description = "商汤小浣熊 OpenAI 兼容反代（Rust 实现）：支持多份认证 JSON 导入与手动切换账号"
+license = "MIT"
+
+[dependencies]
+axum = { version = "0.7", features = ["macros", "multipart"] }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "native-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+futures-util = "0.3"
+bytes = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde", "clock"] }
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_Console",
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

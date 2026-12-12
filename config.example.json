@@ -1,0 +1,67 @@
+{
+  "listen": "0.0.0.0:3066",          // 监听地址；非法必须报错退出
+  "api_key": "",                     // /v1 的 Bearer 鉴权；空 = 不鉴权
+  "max_body_mb": 64,                 // 请求体上限（MB）
+  "upstream": {
+    "llm_base": "https://xiaohuanxiong.com/api/web/llm/v2",
+    "auth_base": "https://xiaohuanxiong.com/api/web/auth/v1",
+    "points_base": "https://xiaohuanxiong.com/api/web/points/v1",
+    "origin": "https://xiaohuanxiong.com",
+    "connect_timeout_seconds": 30,
+    "response_header_timeout_seconds": 120,
+    "request_timeout_seconds": 0,
+    "refresh_timeout_seconds": 30,
+    "catalog_timeout_seconds": 10,
+    "balance_timeout_seconds": 20,
+    "bills_timeout_seconds": 25,
+    "insecure_skip_verify": false,
+    "user_agent": "xhx2api-rs/0.1.0",
+    "extra_headers": {}
+  },
+  "accounts": {
+    "file": "./data/accounts.json",    // 账号池状态文件（token、运行期状态）
+    "dir": "./data/accounts",          // 认证 JSON 配置目录（启动时扫描 *.json）
+    "active_file": "./data/active.json", // 手动选中的账号
+    "strategy": "manual",              // manual | round_robin | priority
+    "refresh_margin_seconds": 300,
+    "cooldown_seconds": 600,
+    "max_attempts": 3,
+    "refresh_on_401": true,
+    "verify_on_import": true           // 导入后打一次上游目录验证 token
+  },
+  "models": {
+    "default": "sn-glm-5-3-flash",
+    "validate": "catalog",             // none | catalog
+    "catalog_cache_seconds": 600,
+    "catalog_cache_file": "./data/model_catalog.json"
+  },
+  "log": {
+    "level": "info",
+    "access_log": true,
+    "buffer_size": 500,
+    "file": ""
+  },
+  "tray": {                        // Windows 右下角托盘图标
+    "enabled": true,                // 是否创建托盘图标
+    "open_browser_on_start": true,  // 启动后自动用浏览器打开管理面板
+    "tip": "商汤小浣熊反代"          // 托盘图标悬停提示
+  },
+  "admin": {
+    "enabled": true,
+    "api_key": "",                     // 面板与 /admin/api 的鉴权；空 = 不鉴权
+    "title": "小浣熊反代"
+  },
+  "checkin": {
+    "enabled": true,
+    "time": "00:01",
+    "on_start": true,
+    "verify_bills": true,
+    "bills_limit": 20,
+    "retry_interval_minutes": 30,
+    "max_attempts_per_day": 5,
+    "history_file": "./data/checkin.json",
+    "history_days": 30,
+    "spacing_ms": 0
+  },
+  "shutdown_timeout_seconds": 10
+}
