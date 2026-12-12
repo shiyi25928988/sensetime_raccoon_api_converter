@@ -493,7 +493,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 | 面板「API 配置」页签 | 页签可切换；`GET /admin/api/apiconf` 返回 base_url / root_url / messages_url / api_key / 模型 11 条 / 端点清单 6 条；浏览器实测渲染出地址、掩码 token、11 个模型 chip 与 4 段接入示例 |
 | 面板生成/关闭 API Key | `POST /admin/api/apikey {"action":"generate"}` → 200 + 32 位 token，`config.json` 的 `api_key` 同步更新，带 token 调 `/v1/models` → 200、不带 → 401；`{"action":"disable"}` → 恢复不鉴权（`/v1/models` 不带 token 仍 200） |
 
-面板实测截图见 `docs/panel.png`。
+面板界面不放截图进仓库（截图里会带出账号手机号等个人信息），字段说明见《管理面板的「API 配置」页签》一节。
 
 ### 仓库里不包含任何账号凭据
 
