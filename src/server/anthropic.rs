@@ -160,6 +160,8 @@ fn anthropic_to_openai(
     out.insert("stream".into(), json!(stream));
 
     let mut messages: Vec<Value> = Vec::new();
+    // 记录 tool_use 的 id，给没有 tool_use_id 的 tool_result 兜底配对
+    let mut tool_ids = ToolIdTracker::default();
 
     // system：字符串或块数组，都转成一条 system 消息。
     if let Some(sys) = obj.get("system") {
@@ -178,7 +180,7 @@ fn anthropic_to_openai(
                     messages.push(json!({ "role": role, "content": s }));
                 }
                 Some(Value::Array(blocks)) => {
-                    let conv = convert_blocks(blocks);
+                    let conv = convert_blocks(blocks, &mut tool_ids);
                     for tr in conv.tool_results {
                         messages.push(json!({
                             "role": "tool",
@@ -290,8 +292,35 @@ struct ToolResult {
     text: String,
 }
 
+/// 记录本次请求里出现过的 tool_use id。
+///
+/// 客户端正常会回传 tool_use_id；万一缺失，就按出现顺序对上前面那个 tool_use，
+/// 避免 tool_call_id 为空导致上游直接报错、整轮对话失败。
+#[derive(Default)]
+struct ToolIdTracker {
+    pending: Vec<String>,
+}
+
+impl ToolIdTracker {
+    fn push(&mut self, id: String) {
+        self.pending.push(id);
+    }
+    /// 取一个还没配对上的 tool_use id。
+    fn take(&mut self) -> Option<String> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.remove(0))
+        }
+    }
+    /// 去掉已经配对上的 id。
+    fn remove(&mut self, id: &str) {
+        self.pending.retain(|x| x != id);
+    }
+}
+
 /// Anthropic content 块 → OpenAI content / tool_calls。
-fn convert_blocks(blocks: &[Value]) -> ConvertedBlocks {
+fn convert_blocks(blocks: &[Value], tool_ids: &mut ToolIdTracker) -> ConvertedBlocks {
     let mut out = ConvertedBlocks {
         parts: Vec::new(),
         tool_calls: Vec::new(),
@@ -317,7 +346,16 @@ fn convert_blocks(blocks: &[Value]) -> ConvertedBlocks {
                 }));
             }
             "tool_use" => {
-                let id = b.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                let mut id = b.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                if id.is_empty() {
+                    // 客户端没给 id：自己补一个，好让后面的 tool_result 能对上
+                    id = format!("call_{}", unique_hex(24));
+                    logx::warn(&format!(
+                        "[anthropic] 收到没有 id 的 tool_use，已生成 {}",
+                        id
+                    ));
+                }
+                tool_ids.push(id.clone());
                 let name = b.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
                 let input = b.get("input").cloned().unwrap_or(Value::Null);
                 out.tool_calls.push(json!({
@@ -330,11 +368,19 @@ fn convert_blocks(blocks: &[Value]) -> ConvertedBlocks {
                 }));
             }
             "tool_result" => {
-                let id = b
+                let mut id = b
                     .get("tool_use_id")
                     .and_then(|i| i.as_str())
                     .unwrap_or("")
                     .to_string();
+                if id.is_empty() {
+                    // tool_result 没有 tool_use_id：按顺序对上前面那个 tool_use
+                    id = tool_ids
+                        .take()
+                        .unwrap_or_else(|| format!("call_{}", unique_hex(24)));
+                } else {
+                    tool_ids.remove(&id);
+                }
                 let text = match b.get("content") {
                     Some(Value::String(s)) => s.clone(),
                     Some(Value::Array(items)) => items
@@ -448,12 +494,19 @@ fn openai_to_anthropic(data: &[u8], client_model: &str) -> Value {
         }
         _ => {}
     }
+    let mut has_tool_calls = false;
     if let Some(tcs) = msg.get("tool_calls").and_then(|t| t.as_array()) {
         for tc in tcs {
             let f = tc.get("function").cloned().unwrap_or(Value::Null);
+            let mut id = tc.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+            if id.is_empty() {
+                // 上游没给 id 时自己补一个：客户端靠 id 把 tool_result 关联回来
+                id = format!("toolu_{}", unique_hex(24));
+            }
+            has_tool_calls = true;
             content.push(json!({
                 "type": "tool_use",
-                "id": tc.get("id").and_then(|i| i.as_str()).unwrap_or(""),
+                "id": id,
                 "name": f.get("name").and_then(|n| n.as_str()).unwrap_or(""),
                 "input": parse_arguments(f.get("arguments")),
             }));
@@ -466,14 +519,10 @@ fn openai_to_anthropic(data: &[u8], client_model: &str) -> Value {
         Some("content_filter") => "end_turn",
         _ => "end_turn",
     };
+    // 只要有工具调用，结束原因必须是 tool_use，客户端据此决定要不要执行工具
+    let stop_reason = if has_tool_calls { "tool_use" } else { stop_reason };
     let (p, c) = extract_usage(data);
-    let msg_id = format!(
-        "msg_{}",
-        v.get("id")
-            .and_then(|i| i.as_str())
-            .unwrap_or("xhx")
-            .trim_start_matches("chatcmpl-")
-    );
+    let msg_id = assistant_msg_id(v.get("id").and_then(|i| i.as_str()));
     json!({
         "id": msg_id,
         "type": "message",
@@ -486,12 +535,18 @@ fn openai_to_anthropic(data: &[u8], client_model: &str) -> Value {
     })
 }
 
-/// OpenAI tool_calls.arguments（JSON 字符串）→ Anthropic input（对象）。
+/// OpenAI tool_calls.arguments（JSON 字符串）→ Anthropic input（必须是对象）。
 fn parse_arguments(args: Option<&Value>) -> Value {
-    match args {
+    let parsed = match args {
         Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or(Value::Null),
         Some(v) => v.clone(),
         None => Value::Null,
+    };
+    // 客户端要求 tool_use.input 是对象，解析失败时给空对象而不是 null
+    if parsed.is_object() {
+        parsed
+    } else {
+        Value::Object(Map::new())
     }
 }
 
@@ -512,23 +567,154 @@ fn extract_usage(data: &[u8]) -> (i64, i64) {
 
 // ---------------------------------------------------------------- 流式转换
 
+/// 流式过程中的内容块类型。
+#[derive(Clone, Copy, PartialEq)]
+enum BlockKind {
+    Text,
+    Tool,
+}
+
+/// 流式过程中的一个内容块。
+///
+/// 关键点：上游 OpenAI 的 tool_calls 是「按 index 增量下发」的，同一个工具调用会被拆成
+/// 多个分片（第一个分片带 id 与 name，后面的分片只带 arguments 增量）。
+/// Anthropic 协议要求一个工具调用对应**一个** tool_use 内容块，所以这里必须按上游 index
+/// 归并；否则客户端会收到一串空 id、空 name 的 tool_use 块，参数 JSON 也被切碎，
+/// 客户端解析失败后整轮会话历史就写不进去（客户端提示「会话历史无法安全更新」）。
+struct BlockState {
+    kind: BlockKind,
+    /// 发给客户端的 Anthropic content_block index（下发 content_block_start 时才分配）
+    index: i64,
+    /// 上游 OpenAI tool_calls[].index（只有工具块有）
+    upstream_index: i64,
+    /// 工具块：tool_use id 与函数名
+    id: String,
+    name: String,
+    /// 工具块：累积起来的参数 JSON
+    args: String,
+    /// 是否已经发过 content_block_start
+    started: bool,
+}
+
 struct AnthropicSse {
     inner: Pin<Box<dyn Stream<Item = Result<RawBytes, reqwest::Error>> + Send>>,
     pending: BytesMut,
     model: String,
     msg_id: String,
     started: bool,
-    text_open: bool,
-    text_index: i64,
-    tool_blocks: Vec<i64>,
+    /// 已经开过的内容块（文本块与工具块都在这里）
+    blocks: Vec<BlockState>,
+    /// 当前还开着的块在 blocks 里的下标
+    open_block: Option<usize>,
+    /// 下一个要分配的 Anthropic content_block index
     next_index: i64,
     input_tokens: i64,
     output_tokens: i64,
     stop_reason: Option<String>,
     finished: bool,
+    /// 收尾事件（message_delta / message_stop）是否已经发过
+    closed: bool,
     entry: Arc<Mutex<RequestLog>>,
     logs: Arc<crate::logbuf::LogBuffer>,
     started_at: Instant,
+}
+
+impl AnthropicSse {
+    /// 关闭当前开着的块（发 content_block_stop）。
+    fn close_open_block(&mut self, out: &mut Vec<u8>) {
+        if let Some(i) = self.open_block.take() {
+            let index = self.blocks[i].index;
+            out.extend(sse_event(
+                "content_block_stop",
+                &json!({ "type": "content_block_stop", "index": index }),
+            ));
+        }
+    }
+
+    /// 打开一个文本块（先关掉上一个块）。
+    fn open_text_block(&mut self, out: &mut Vec<u8>) -> usize {
+        self.close_open_block(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.blocks.push(BlockState {
+            kind: BlockKind::Text,
+            index,
+            upstream_index: -1,
+            id: String::new(),
+            name: String::new(),
+            args: String::new(),
+            started: true,
+        });
+        out.extend(sse_event(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": { "type": "text", "text": "" },
+            }),
+        ));
+        self.open_block = Some(self.blocks.len() - 1);
+        self.blocks.len() - 1
+    }
+
+    /// 打开一个已经存在的工具块（先关掉上一个块）。
+    fn open_tool_block(&mut self, pos: usize, out: &mut Vec<u8>) {
+        self.close_open_block(out);
+        let index = self.next_index;
+        self.next_index += 1;
+        self.blocks[pos].index = index;
+        self.blocks[pos].started = true;
+        let id = self.blocks[pos].id.clone();
+        let name = self.blocks[pos].name.clone();
+        let content_block = json!({
+            "type": "tool_use",
+            "id": id,
+            "name": name,
+            "input": {},
+        });
+        out.extend(sse_event(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start",
+                "index": index,
+                "content_block": content_block,
+            }),
+        ));
+        self.open_block = Some(pos);
+    }
+
+    /// 把还没下发的工具块补发出去（上游漏发 id 或 name 时兜底）。
+    fn flush_pending_tools(&mut self, out: &mut Vec<u8>) {
+        let pending: Vec<usize> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.kind == BlockKind::Tool && !b.started)
+            .map(|(i, _)| i)
+            .collect();
+        for pos in pending {
+            if self.blocks[pos].id.is_empty() {
+                self.blocks[pos].id = format!("toolu_{}", unique_hex(24));
+            }
+            if self.blocks[pos].name.is_empty() {
+                self.blocks[pos].name = "unknown_tool".to_string();
+                logx::warn("[anthropic] 上游工具调用缺少 name，已用 unknown_tool 兜底");
+            }
+            self.open_tool_block(pos, out);
+            let args = self.blocks[pos].args.clone();
+            if !args.is_empty() {
+                let index = self.blocks[pos].index;
+                out.extend(sse_event(
+                    "content_block_delta",
+                    &json!({
+                        "type": "content_block_delta",
+                        "index": index,
+                        "delta": { "type": "input_json_delta", "partial_json": args },
+                    }),
+                ));
+            }
+        }
+    }
 }
 
 /// 流式：上游 OpenAI SSE → Anthropic 事件流。
@@ -547,14 +733,14 @@ async fn forward_anthropic_stream(
         model: client_model.to_string(),
         msg_id: String::new(),
         started: false,
-        text_open: false,
-        text_index: 0,
-        tool_blocks: Vec::new(),
+        blocks: Vec::new(),
+        open_block: None,
         next_index: 0,
         input_tokens: 0,
         output_tokens: 0,
         stop_reason: None,
         finished: false,
+        closed: false,
         entry: entry.clone(),
         logs: st.logs.clone(),
         started_at: started,
@@ -571,13 +757,15 @@ async fn forward_anthropic_stream(
                 continue;
             }
             if stt.finished {
-                // 上游结束：补齐收尾事件并落日志。
+                // 上游结束：处理最后一点残留数据，补齐收尾事件后落日志。
+                let mut out = Vec::new();
                 if !stt.pending.is_empty() {
-                    let line = stt.pending.split();
-                    let mut out = handle_sse_line(&mut stt, &line);
-                    out.extend(closing_events(&stt));
+                    let leftover: Vec<u8> = stt.pending.split().to_vec();
                     stt.pending = BytesMut::new();
-                    stt.finished = true;
+                    out.extend(handle_sse_line(&mut stt, &leftover));
+                }
+                out.extend(closing_events(&mut stt));
+                if !out.is_empty() {
                     return Some((Ok(out.into()), stt));
                 }
                 log_stream_done(&stt);
@@ -611,6 +799,10 @@ async fn forward_anthropic_stream(
 
 /// 处理一行上游 SSE，返回要发给客户端的字节（可能为空）。
 fn handle_sse_line(st: &mut AnthropicSse, line: &[u8]) -> Vec<u8> {
+    // 已经收尾了就不再产生内容事件
+    if st.closed {
+        return Vec::new();
+    }
     let text = String::from_utf8_lossy(line);
     let trimmed = text.trim();
     if !trimmed.starts_with("data:") {
@@ -635,13 +827,7 @@ fn handle_sse_line(st: &mut AnthropicSse, line: &[u8]) -> Vec<u8> {
     if !st.started {
         st.started = true;
         if st.msg_id.is_empty() {
-            st.msg_id = format!(
-                "msg_{}",
-                v.get("id")
-                    .and_then(|i| i.as_str())
-                    .unwrap_or("xhx")
-                    .trim_start_matches("chatcmpl-")
-            );
+            st.msg_id = assistant_msg_id(v.get("id").and_then(|i| i.as_str()));
         }
         out.extend(sse_event(
             "message_start",
@@ -677,71 +863,89 @@ fn handle_sse_line(st: &mut AnthropicSse, line: &[u8]) -> Vec<u8> {
     // 文本增量
     if let Some(Value::String(s)) = delta.get("content") {
         if !s.is_empty() {
-            if !st.text_open {
-                st.text_open = true;
-                let idx = st.next_index;
-                st.next_index += 1;
-                out.extend(sse_event(
-                    "content_block_start",
-                    &json!({
-                        "type": "content_block_start",
-                        "index": idx,
-                        "content_block": { "type": "text", "text": "" },
-                    }),
-                ));
-                st.text_index = idx;
+            // 当前开着的不是文本块时，先把挂起的工具块发完再开文本块，保证块顺序
+            let open_is_text = st.open_block.map(|i| st.blocks[i].kind) == Some(BlockKind::Text);
+            if !open_is_text {
+                st.flush_pending_tools(&mut out);
+                st.open_text_block(&mut out);
             }
+            let index = st.blocks[st.open_block.unwrap()].index;
             out.extend(sse_event(
                 "content_block_delta",
                 &json!({
                     "type": "content_block_delta",
-                    "index": st.text_index,
+                    "index": index,
                     "delta": { "type": "text_delta", "text": s },
                 }),
             ));
         }
     }
 
-    // 工具调用增量
+    // 工具调用增量：按上游 index 归并成同一个 Anthropic tool_use 块
     if let Some(tcs) = delta.get("tool_calls").and_then(|t| t.as_array()) {
         for tc in tcs {
             let f = tc.get("function").cloned().unwrap_or(Value::Null);
+            let upstream_index = tc.get("index").and_then(|i| i.as_i64()).unwrap_or(0);
+            let id = tc.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
             let name = f.get("name").and_then(|n| n.as_str()).unwrap_or("").to_string();
-            let id = tc
-                .get("id")
-                .and_then(|i| i.as_str())
-                .unwrap_or("")
-                .to_string();
-            let args = f
-                .get("arguments")
-                .and_then(|a| a.as_str())
-                .unwrap_or("")
-                .to_string();
-            let idx = st.next_index;
-            st.next_index += 1;
-            st.tool_blocks.push(idx);
-            out.extend(sse_event(
-                "content_block_start",
-                &json!({
-                    "type": "content_block_start",
-                    "index": idx,
-                    "content_block": {
-                        "type": "tool_use",
-                        "id": id,
-                        "name": name,
-                        "input": {},
-                    },
-                }),
-            ));
-            if !args.is_empty() {
-                out.extend(sse_event(
-                    "content_block_delta",
-                    &json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "input_json_delta", "partial_json": args },
-                    }),
-                ));
+            let args = f.get("arguments").and_then(|a| a.as_str()).unwrap_or("").to_string();
+
+            // 找到（或新建）这个上游 index 对应的工具块
+            let pos = match st
+                .blocks
+                .iter()
+                .position(|b| b.kind == BlockKind::Tool && b.upstream_index == upstream_index)
+            {
+                Some(p) => p,
+                None => {
+                    st.blocks.push(BlockState {
+                        kind: BlockKind::Tool,
+                        index: -1,
+                        upstream_index,
+                        id: String::new(),
+                        name: String::new(),
+                        args: String::new(),
+                        started: false,
+                    });
+                    st.blocks.len() - 1
+                }
+            };
+            if !id.is_empty() {
+                st.blocks[pos].id = id;
+            }
+            if !name.is_empty() {
+                st.blocks[pos].name = name;
+            }
+            st.blocks[pos].args.push_str(&args);
+
+            if st.blocks[pos].started {
+                // 块已经在流里了：只补参数增量
+                if !args.is_empty() {
+                    let index = st.blocks[pos].index;
+                    out.extend(sse_event(
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": { "type": "input_json_delta", "partial_json": args },
+                        }),
+                    ));
+                }
+            } else if !st.blocks[pos].id.is_empty() && !st.blocks[pos].name.is_empty() {
+                // 第一次拿到 id 与 name：开块，并把已累积的参数一次性发出去
+                st.open_tool_block(pos, &mut out);
+                let buffered = st.blocks[pos].args.clone();
+                if !buffered.is_empty() {
+                    let index = st.blocks[pos].index;
+                    out.extend(sse_event(
+                        "content_block_delta",
+                        &json!({
+                            "type": "content_block_delta",
+                            "index": index,
+                            "delta": { "type": "input_json_delta", "partial_json": buffered },
+                        }),
+                    ));
+                }
             }
         }
     }
@@ -753,27 +957,26 @@ fn handle_sse_line(st: &mut AnthropicSse, line: &[u8]) -> Vec<u8> {
             "tool_calls" | "function_call" => "tool_use".to_string(),
             _ => "end_turn".to_string(),
         });
-        out.extend(closing_events(st));
-        st.finished = true;
+        // 只要有工具块，结束原因必须是 tool_use，客户端据此决定要不要执行工具
+        if st.blocks.iter().any(|b| b.kind == BlockKind::Tool) {
+            st.stop_reason = Some("tool_use".to_string());
+        }
+        // 这里不收尾：上游的 usage 分片在 finish_reason 之后才到，
+        // 等 [DONE] 或连接结束时再发 message_delta，客户端拿到的 token 数才准。
     }
     out
 }
 
-/// 收尾事件：content_block_stop → message_delta → message_stop。
-fn closing_events(st: &AnthropicSse) -> Vec<u8> {
+/// 收尾事件：补齐没下发的块 → content_block_stop → message_delta → message_stop。
+fn closing_events(st: &mut AnthropicSse) -> Vec<u8> {
+    // 收尾事件只发一次，避免客户端收到重复的 message_stop
+    if st.closed {
+        return Vec::new();
+    }
+    st.closed = true;
     let mut out = Vec::new();
-    if st.text_open {
-        out.extend(sse_event(
-            "content_block_stop",
-            &json!({ "type": "content_block_stop", "index": st.text_index }),
-        ));
-    }
-    for idx in &st.tool_blocks {
-        out.extend(sse_event(
-            "content_block_stop",
-            &json!({ "type": "content_block_stop", "index": idx }),
-        ));
-    }
+    st.flush_pending_tools(&mut out);
+    st.close_open_block(&mut out);
     out.extend(sse_event(
         "message_delta",
         &json!({
@@ -822,6 +1025,45 @@ fn log_stream_done(st: &AnthropicSse) {
             snapshot.completion_tokens,
             snapshot.error
         ));
+    }
+}
+
+/// 生成一段随机十六进制串（用于兜底 id），同一进程内不会重复。
+fn unique_hex(len: usize) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut seed = now ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    seed |= 1;
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        out.push(std::char::from_digit((seed % 16) as u32, 16).unwrap_or('0'));
+    }
+    out
+}
+
+/// 助手消息 id：优先沿用上游 id（上游每次请求都不同），缺失时自己生成唯一值。
+///
+/// id 必须每轮不同：客户端把消息 id 写进会话历史的身份向量，
+/// 重复的 id 会让客户端判定「历史无法安全更新」而直接失败。
+fn assistant_msg_id(upstream: Option<&str>) -> String {
+    match upstream {
+        Some(s) => {
+            let s = s.trim().trim_start_matches("chatcmpl-");
+            if s.is_empty() {
+                format!("msg_{}", unique_hex(24))
+            } else {
+                format!("msg_{}", s)
+            }
+        }
+        None => format!("msg_{}", unique_hex(24)),
     }
 }
 
