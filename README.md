@@ -236,7 +236,7 @@ start http://127.0.0.1:3066/admin
 |---|---|---|---|
 | GET | `/healthz` | 无 | 健康检查。 |
 | GET | `/favicon.ico` | 无 | 返回 204（在鉴权前短路）。 |
-| GET | `/v1/models` | `api_key` | OpenAI 模型列表。 |
+| GET | `/v1/models` | `api_key` | OpenAI 模型列表：`id` 是请求用的模型 ID，`display_name` 是模型名（如 `Raccoon-Work`），`description` 是一句话说明。 |
 | POST | `/v1/chat/completions` | `api_key` | 聊天补全（OpenAI 形状），支持流式/非流式、思维链、function calling、图片输入。 |
 | POST | `/v1/messages` | `api_key` | **Anthropic Messages API 兼容端点**，支持流式/非流式、图片、工具调用。鉴权同时接受 `Authorization: Bearer` 与 `x-api-key`。 |
 | GET | `/admin`、`/admin/` | `admin.api_key` | 内嵌管理面板 HTML。 |
@@ -322,6 +322,10 @@ Windows 下运行会在**右下角通知区域**放一个浣熊图标，同时�
 ## 管理面板的「API 配置」页签
 
 面板顶部分成两个页签：「账号与状态」（账号池、模型目录、签到、请求日志）和「API 配置」。
+
+> 上游的模型目录字段命名比较绕：`description` 其实是**模型名称**（如 `Raccoon-Work`），
+> `display_description` 才是**一句话说明**（如「适合复杂办公任务、代码开发、调试和图像识别等任务」）。
+> 本实现按实际含义取值，所以第三方客户端（Cherry Studio / NextChat 等）列出来的是模型名而不是说明。
 后者把这份代理对外暴露的接入信息集中在一页，直接复制到客户端即可：
 
 | 卡片 | 内容 |
@@ -331,7 +335,7 @@ Windows 下运行会在**右下角通知区域**放一个浣熊图标，同时�
 | Messages 完整地址 | `http://127.0.0.1:3066/v1/messages` |
 | API Key（Token） | 客户端要带的 token，默认掩码显示，可「显示」「复制」，也能一键生成或关闭鉴权 |
 | 管理面板地址 / 管理密钥 | 面板自身地址，以及 `admin.api_key`（管理端密钥，与客户端 token 是两回事） |
-| 可用模型 | 上游模型目录，点一下复制模型名 |
+| 可用模型 | 上游模型目录（显示模型名），点一下复制模型 ID |
 | 接入示例 | 按当前地址和 key 现场生成的 curl（OpenAI / Anthropic）、Claude Code 环境变量、OpenAI SDK 片段 |
 | 接口清单 | 所有对外端点一览 |
 
@@ -477,7 +481,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 | `POST /admin/api/accounts/select {"id":null}` | 取消手动切换，回到自动选号 |
 | `PATCH /admin/api/accounts/{id}`（禁用 / 启用） | 200，`enabled` 计数随之增减 |
 | `DELETE /admin/api/accounts/{id}` | 200；删掉当前选中账号时自动清空选中 |
-| `GET /v1/models` | 200，OpenAI 形状列表，含 `credits` 倍率 |
+| `GET /v1/models` | 200，OpenAI 形状列表，含 `credits` 倍率；`id`=`raccoon-090dd3`、`display_name`=`Raccoon-Work`、`description`=`适合复杂办公任务…` |
 | 未知模型 → `POST /v1/chat/completions` | 400 `model_not_found` |
 | `GET /admin/api/checkin`、`POST /admin/api/checkin/run` | 200，签到历史落盘 `data/checkin.json` |
 | `GET /admin/api/requests` | 200，记录模型/账号/状态/耗时/token |

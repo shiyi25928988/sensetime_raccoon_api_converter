@@ -25,6 +25,7 @@ pub async fn handle_models(
             "created": created,
             "owned_by": "xiaohuanxiong",
             "display_name": m.display_name,
+            "description": m.description,
         });
         let credits = credits_of(m.billing_effective_multiplier.or(m.billing_multiplier));
         if !credits.is_empty() {

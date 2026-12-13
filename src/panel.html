@@ -171,7 +171,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
     </div>
 
     <div class="card">
-      <h2>可用模型（点击复制模型名）</h2>
+      <h2>可用模型（显示模型名，点击复制模型 ID）</h2>
       <div class="chips" id="cfgModels"><span style="color:var(--muted)">加载中…</span></div>
     </div>
 
@@ -272,7 +272,7 @@ function renderApi(){
 
   const ms = CFG.models || [];
   document.getElementById('cfgModels').innerHTML = ms.length
-    ? ms.map(m => '<button class="chip" data-model="'+esc(m.id)+'">'+esc(m.id)+(m.credits?(' · '+esc(m.credits)):'')+'</button>').join('')
+    ? ms.map(m => '<button class="chip" data-model="'+esc(m.id)+'" title="'+esc((m.display_name||m.id)+'　'+(m.description||''))+'">'+esc(m.display_name||m.id)+(m.credits?(' · '+esc(m.credits)):'')+'</button>').join('')
     : '<span style="color:var(--muted)">目录为空，先在「账号与状态」页签导入账号</span>';
 
   document.getElementById('cfgEndpoints').innerHTML = (CFG.endpoints||[]).map(e =>

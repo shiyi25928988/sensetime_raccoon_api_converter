@@ -432,6 +432,7 @@ pub async fn admin_apiconf(
             json!({
                 "id": m.id,
                 "display_name": m.display_name,
+                "description": m.description,
                 "credits": crate::server::models::credits_of(
                     m.billing_effective_multiplier.or(m.billing_multiplier)
                 ),

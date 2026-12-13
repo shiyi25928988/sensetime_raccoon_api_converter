@@ -515,7 +515,12 @@ fn normalize_catalog_entry(entry: &Value) -> Option<Model> {
                 .filter(|s| !s.is_empty())
         })?
         .to_string();
-    let codename = entry
+    // 上游的字段命名有点绕，这里要按实际含义取值：
+    //   description        = 模型名称（如 Raccoon-Work、SenseNova-6.8-Flash-Lite）
+    //   display_description = 一句话描述（如「适合复杂办公任务、代码开发、调试和图像识别等任务」）
+    // 早前把两者取反了，导致 /v1/models 的 display_name 全是描述文字，
+    // 第三方客户端（Cherry Studio / NextChat 等）列出来的就只有「说明」而没有模型名。
+    let title = entry
         .get("description")
         .and_then(|v| v.as_str())
         .unwrap_or("")
@@ -527,17 +532,11 @@ fn normalize_catalog_entry(entry: &Value) -> Option<Model> {
         .unwrap_or("")
         .trim()
         .to_string();
-    let mut display_name: String = display_desc.chars().take(64).collect();
-    if display_name.is_empty() {
-        display_name = codename.clone();
-    }
+    let mut display_name = title;
     if display_name.is_empty() {
         display_name = name.clone();
     }
-    let mut description = display_desc;
-    if description.is_empty() {
-        description = codename;
-    }
+    let description = display_desc;
     let params = entry.get("params");
     let pick = |top: Option<&Value>, nested: Option<&Value>| -> Option<i64> {
         let v = top.or(nested)?;

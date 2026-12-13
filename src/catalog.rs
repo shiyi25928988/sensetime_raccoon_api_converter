@@ -4,6 +4,9 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
+/// 目录缓存格式版本（改动字段含义时 +1，旧缓存自动作废）。
+const CACHE_VERSION: i64 = 2;
+
 /// 模型目录缓存：内存（TTL）→ 持久化文件 → 空。
 pub struct Catalog {
     models: RwLock<Vec<Model>>,
@@ -43,6 +46,10 @@ impl Catalog {
             Ok(v) => v,
             Err(_) => return,
         };
+        // 缓存格式版本：字段含义调整后旧缓存作废，重新向上游拉。
+        if v.get("version").and_then(|x| x.as_i64()) != Some(CACHE_VERSION) {
+            return;
+        }
         let mut models = Vec::new();
         if let Some(list) = v.get("models").and_then(|m| m.as_array()) {
             for m in list {
@@ -106,7 +113,7 @@ impl Catalog {
         if self.cache_file.as_os_str().is_empty() {
             return;
         }
-        let payload = json!({ "models": models, "refreshed_at": now_ms() });
+        let payload = json!({ "version": CACHE_VERSION, "models": models, "refreshed_at": now_ms() });
         if let Some(parent) = self.cache_file.parent() {
             if !parent.as_os_str().is_empty() {
                 let _ = std::fs::create_dir_all(parent);
