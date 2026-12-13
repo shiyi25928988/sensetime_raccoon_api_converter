@@ -412,6 +412,61 @@ cargo run -- --config config.json
 `libwinpthread-1.dll`（GNU 工具链的运行时，**必须与 exe 同目录**）。
 Windows 本机构建注意事项见文末《本机构建与验证记录》。
 
+## 一键构建脚本（带环境体检）
+
+`scripts\build.ps1` 会**先体检当前编译环境，再编译、部署、打包、可选重启**：
+
+```powershell
+# 只体检，不编译
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -CheckOnly
+
+# 体检 + 编译 + 部署到 bin\ + 打包 + 重启服务并检查 /healthz
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Restart
+```
+
+也可以直接双击 `scripts\build.cmd`（参数原样透传，双击时暂停看结果）。
+
+体检项与它对应的「坑」：
+
+| 检查项 | 对应的坑 |
+|---|---|
+| 目标工具链 `stable-x86_64-pc-windows-gnu` | rustup 默认是 MSVC 工具链，而 `windows-sys`/`schannel` 这类 raw-dylib crate 必须用 GNU 工具链 |
+| `as.exe` / `dlltool.exe` | rustup 官方 GNU 工具链**不含** GNU 汇编器，缺了它链接期会报 `dlltool could not create import library … CreateProcess` |
+| 构建目录是否纯 ASCII | GNU `ld` 不支持中文路径，产物目录含中文会报 `cannot open output file` |
+| `libgcc_s_seh-1.dll` / `libwinpthread-1.dll` | 运行时 DLL 必须与 exe 同目录，否则双击就闪退 |
+| 是否有实例正在运行 | 运行中的 exe 被占用，链接期报「拒绝访问 (os error 5)」 |
+| cargo 镜像源 | 没配 rsproxy 的话 crates.io 直连很慢 |
+| 配置文件与监听端口 | 重启后按配置里的端口做 `/healthz` 探活 |
+
+常用参数：
+
+| 参数 | 作用 |
+|---|---|
+| `-CheckOnly` | 只做环境体检 |
+| `-Restart` | 编译后停旧实例、启新实例并探活 |
+| `-SkipPackage` | 不打包 zip |
+| `-IncludeData` | 打包时带上 `data/`（**含账号凭据**，默认不带） |
+| `-Toolchain <名字>` | 指定工具链，默认 `stable-x86_64-pc-windows-gnu` |
+| `-TargetDir <路径>` | 指定构建目录，默认 `C:\xhx2api-target\main`（必须是纯 ASCII） |
+| `-MinGwBin <路径>` | 指定 mingw binutils 目录（就是有 `as.exe`/`dlltool.exe` 的那个） |
+| `-Force` | 体检出现 FAIL 项也继续编译 |
+
+体检输出形如：
+
+```
+=== 环境体检 ===
+  [OK  ] cargo                    cargo 1.100.1 (3acc79c0c 2026-11-05)
+  [OK  ] 工具链 stable-x86_64-pc-windows-gnu 已安装
+  [OK  ] GNU 汇编器 as.exe         C:\xhx2api-target\mingw64\mingw64\bin\as.exe
+  [OK  ] 构建目录(ASCII)            C:\xhx2api-target\main
+  [FAIL] GNU 汇编器 as.exe         未找到  → 安装 mingw-w64 binutils（或用 -MinGwBin 指定）
+```
+
+> 脚本按 **UTF-8 with BOM** 保存：PowerShell 5.1 读到没有 BOM 的 .ps1 会按 GBK 解码，
+> 中文注释会直接把语法搞乱。改动脚本后请保留 BOM。
+
+---
+
 源码结构：
 
 ```
@@ -436,6 +491,9 @@ src/
     ├── models.rs    # /v1/models
     ├── admin.rs     # /admin/api/*
     └── panel.rs     # /admin
+scripts/
+├── build.ps1        # 构建脚本（环境体检 + 编译 + 部署 + 打包 + 重启）
+└── build.cmd        # 双击入口
 ```
 
 ---
