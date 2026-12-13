@@ -328,7 +328,11 @@ if ($Restart) {
     $runExe = Join-Path $binDir 'xhx2api-rs.exe'
     $cfgArg = $Config
     if (-not (Test-Path -LiteralPath (Join-Path $Root $Config))) { $cfgArg = 'config.example.json' }
-    $proc = Start-Process -FilePath $runExe -ArgumentList '--config', $cfgArg -WorkingDirectory $Root -PassThru
+    # 用独立控制台启动（ShellExecute 方式）：
+    # 若把标准输出重定向到文件，子进程会继承父进程的控制台句柄，
+    # 父脚本所在的管道永远等不到 EOF，调用方看起来就像“卡住了”，
+    # 而且脚本退出时服务也会被一起带走。
+    $proc = Start-Process -FilePath $runExe -ArgumentList '--config', $cfgArg -WorkingDirectory $Root -WindowStyle Minimized -PassThru
     Write-Host ('  已启动，PID ' + $proc.Id) -ForegroundColor DarkGray
     $ok = $false
     for ($i = 0; $i -lt 15; $i++) {
