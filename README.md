@@ -236,7 +236,7 @@ start http://127.0.0.1:3066/admin
 |---|---|---|---|
 | GET | `/healthz` | 无 | 健康检查。 |
 | GET | `/favicon.ico` | 无 | 返回 204（在鉴权前短路）。 |
-| GET | `/v1/models` | `api_key` | OpenAI 模型列表：`id` 是请求用的模型 ID，`display_name` 是模型名（如 `Raccoon-Work`），`description` 是一句话说明。 |
+| GET | `/v1/models` | `api_key` | OpenAI 模型列表：`id`（`name` 同值）是请求用的模型 ID，`display_name` 是模型名（如 `Raccoon-Work`），`description` 是一句话说明。 |
 | POST | `/v1/chat/completions` | `api_key` | 聊天补全（OpenAI 形状），支持流式/非流式、思维链、function calling、图片输入。 |
 | POST | `/v1/messages` | `api_key` | **Anthropic Messages API 兼容端点**，支持流式/非流式、图片、工具调用。鉴权同时接受 `Authorization: Bearer` 与 `x-api-key`。 |
 | GET | `/admin`、`/admin/` | `admin.api_key` | 内嵌管理面板 HTML。 |

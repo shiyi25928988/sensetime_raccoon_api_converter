@@ -21,6 +21,9 @@ pub async fn handle_models(
     for m in &models {
         let mut entry = json!({
             "id": m.id,
+            // 部分第三方客户端只认 name；这里给和 id 一样的值，
+            // 避免它们把 display_name（模型名）当成请求用的模型 ID 发出去。
+            "name": m.id,
             "object": "model",
             "created": created,
             "owned_by": "xiaohuanxiong",
