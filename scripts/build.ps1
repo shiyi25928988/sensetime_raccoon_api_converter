@@ -174,13 +174,10 @@ foreach ($d in @('libgcc_s_seh-1.dll', 'libwinpthread-1.dll')) {
 
 # 正在运行的实例（会锁住 exe 导致链接失败）
 $running = @(Get-Process -Name 'xhx2api-rs' -ErrorAction SilentlyContinue)
-if ($running.Count -gt 0) {
+$wasRunning = ($running.Count -gt 0)
+if ($wasRunning) {
     $ids = ($running | ForEach-Object { $_.Id }) -join ','
-    if ($Restart) {
-        Add-Check '旧实例占用' 'WARN' ('运行中(PID ' + $ids + ')，稍后会被自动停止') ''
-    } else {
-        Add-Check '旧实例占用' 'WARN' ('运行中(PID ' + $ids + ')，可能锁住 exe 导致链接失败') '加 -Restart 可让脚本先停再编，或手动关闭托盘里的服务'
-    }
+    Add-Check '旧实例占用' 'WARN' ('运行中(PID ' + $ids + ')，部署新程序时会自动停掉并在结束时重新拉起') '若想保留现运行的服务，可先在托盘里「退出服务」再编译'
 } else {
     Add-Check '旧实例占用' 'OK' '没有正在运行的实例'
 }
@@ -277,18 +274,54 @@ Write-Host ('  编译完成：' + $exe) -ForegroundColor Green
 # ---------------------------------------------------------------- 3. 部署到 bin\
 $binDir = Join-Path $Root 'bin'
 if (-not (Test-Path -LiteralPath $binDir)) { New-Item -ItemType Directory -Path $binDir | Out-Null }
-Copy-Item -LiteralPath $exe -Destination (Join-Path $binDir 'xhx2api-rs.exe') -Force
+
+# 停掉正在运行的实例：exe 被占用时没法覆盖，必须先释放文件句柄
+function Stop-Raccoon {
+    $procs = @(Get-Process -Name 'xhx2api-rs' -ErrorAction SilentlyContinue)
+    if ($procs.Count -eq 0) { return $false }
+    Write-Host ('  正在停止旧实例（PID ' + (($procs | ForEach-Object { $_.Id }) -join ',') + '）…') -ForegroundColor Yellow
+    $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+    for ($i = 0; $i -lt 24; $i++) {
+        Start-Sleep -Milliseconds 250
+        if (-not (Get-Process -Name 'xhx2api-rs' -ErrorAction SilentlyContinue)) { break }
+    }
+    return $true
+}
+
+# 复制到 bin\：被占用就自动停服后重试
+function Copy-ToBin {
+    param([string]$Src, [string]$Dst)
+    for ($i = 0; $i -lt 24; $i++) {
+        try {
+            Copy-Item -LiteralPath $Src -Destination $Dst -Force
+            return $true
+        } catch {
+            if ($i -eq 0) {
+                Write-Host ('  ' + (Split-Path -Leaf $Dst) + ' 被占用，正在释放…') -ForegroundColor Yellow
+                [void](Stop-Raccoon)
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+    return $false
+}
+
+if (-not (Copy-ToBin $exe (Join-Path $binDir 'xhx2api-rs.exe'))) {
+    Write-Host '  部署失败：bin\xhx2api-rs.exe 一直被占用。' -ForegroundColor Red
+    Write-Host '  请先在托盘图标上右键「退出服务」，或结束 xhx2api-rs 进程后重新运行。' -ForegroundColor Red
+    exit 3
+}
 foreach ($d in @('libgcc_s_seh-1.dll', 'libwinpthread-1.dll')) {
     foreach ($dir in $dllSearch) {
         if ([string]::IsNullOrWhiteSpace($dir)) { continue }
         $p = Join-Path $dir $d
         if (Test-Path -LiteralPath $p) {
-            Copy-Item -LiteralPath $p -Destination (Join-Path $binDir $d) -Force
+            [void](Copy-ToBin $p (Join-Path $binDir $d))
             break
         }
     }
 }
-Write-Host ('  已部署到 bin\（含运行时 DLL）') -ForegroundColor Green
+Write-Host '  已部署到 bin\（含运行时 DLL）' -ForegroundColor Green
 
 # ---------------------------------------------------------------- 4. 打包
 if (-not $SkipPackage) {
@@ -319,12 +352,13 @@ if (-not $SkipPackage) {
     Write-Host ('  打包完成：' + $zipInfo.Name + '（' + [math]::Round($zipInfo.Length / 1MB, 2) + ' MB）') -ForegroundColor Green
 }
 
-# ---------------------------------------------------------------- 5. 重启服务
-if ($Restart) {
+# ---------------------------------------------------------------- 5. 服务状态复原
+# 之前服务在跑（或者显式指定 -Restart），就把新程序重新拉起来，
+# 保证服务不会因为这次构建而长时间不可用。
+if ($Restart -or $wasRunning) {
     Write-Host ''
     Write-Host '=== 重启服务 ===' -ForegroundColor Cyan
-    Get-Process -Name 'xhx2api-rs' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 800
+    [void](Stop-Raccoon)
     $runExe = Join-Path $binDir 'xhx2api-rs.exe'
     $cfgArg = $Config
     if (-not (Test-Path -LiteralPath (Join-Path $Root $Config))) { $cfgArg = 'config.example.json' }

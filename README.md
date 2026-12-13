@@ -444,6 +444,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 -Restart
 |---|---|
 | `-CheckOnly` | 只做环境体检 |
 | `-Restart` | 编译后停旧实例、启新实例并探活 |
+| （无需参数） | 若构建前服务在跑，脚本会在**部署那一步自动停掉旧实例**（exe 被占用无法覆盖），构建完再把新程序拉起来并探活，服务不会长时间不可用 |
 | `-SkipPackage` | 不打包 zip |
 | `-IncludeData` | 打包时带上 `data/`（**含账号凭据**，默认不带） |
 | `-Toolchain <名字>` | 指定工具链，默认 `stable-x86_64-pc-windows-gnu` |
