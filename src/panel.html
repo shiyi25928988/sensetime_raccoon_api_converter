@@ -100,6 +100,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 
     <div class="card">
       <h2>账号池</h2>
+      <div class="row" style="margin-bottom:4px">
+        <button id="btnPoints">刷新积分</button>
+        <span class="hint">积分取自上游实时余额，后台会自动定时刷新，也可以点按钮立即刷新</span>
+      </div>
+      <div class="msg" id="pointsMsg"></div>
       <div class="scroll">
         <table>
           <thead><tr>
@@ -312,13 +317,19 @@ async function load(){
         : (a.cooldown_until > Date.now() ? '<span class="badge warn">冷却中</span>'
         : (a.expired ? '<span class="badge err">已过期</span>' : '<span class="badge ok">可用</span>'));
       const act = a.active ? '<span class="badge acc">当前</span> ' : '';
+      const pt = a.points || {};
+      const ptVal = (pt.available_points!=null) ? esc(pt.available_points) : '-';
+      const ptWhen = pt.checked_at
+        ? ('<div style="color:var(--muted);font-size:11px">'+esc(String(pt.checked_at).replace('T',' ').slice(0,19))+'</div>')
+        : '';
+      const ptTip = ['daily','monthly','reward','topup'].filter(k=>pt[k]!=null).map(k=>k+' '+pt[k]).join(' · ');
       return '<tr>' +
         '<td>'+act+esc(a.name)+'<div style="color:var(--muted);font-size:11px">'+esc(a.id)+'</div></td>' +
         '<td>'+esc(a.phone||'-')+'</td>' +
         '<td>'+state+'</td>' +
         '<td><code>'+esc(a.token_tail||'-')+'</code>'+(a.has_refresh_token?' <span class="badge">R</span>':'')+'</td>' +
         '<td>'+(a.expires_at? esc(a.expires_in_seconds)+'s' : '-')+'</td>' +
-        '<td>'+(a.points && a.points.available_points!=null ? esc(a.points.available_points) : '-')+'</td>' +
+        '<td'+(ptTip ? (' title="'+esc(ptTip)+'"') : '')+'>'+ptVal+ptWhen+'</td>' +
         '<td>'+esc(a.source||'-')+'</td>' +
         '<td style="color:var(--err);max-width:220px">'+esc(a.last_error||'')+'</td>' +
         '<td style="white-space:nowrap">' +
@@ -447,6 +458,26 @@ document.getElementById('btnScan').addEventListener('click', async () => {
   catch(e){ msg.className='msg err'; msg.textContent='扫描失败：'+e.message; }
   load();
 });
+document.getElementById('btnPoints').addEventListener('click', async () => {
+  const msg = document.getElementById('pointsMsg');
+  const btn = document.getElementById('btnPoints');
+  btn.disabled = true;
+  msg.className = 'msg';
+  msg.textContent = '正在拉取上游余额…';
+  try {
+    const r = await api('/admin/api/accounts/balance');
+    const ok = r.filter(x=>!x.error).length;
+    const detail = r.map(x=>x.name+' '+(x.error ? ('失败：'+x.error) : (x.available_points!=null ? x.available_points : '-'))).join('；');
+    msg.className = ok ? 'msg ok' : 'msg err';
+    msg.textContent = '已刷新 '+ok+'/'+r.length+' 个账号的积分' + (detail ? ('：'+detail) : '');
+  } catch(e) {
+    msg.className = 'msg err';
+    msg.textContent = '刷新失败：'+e.message;
+  }
+  btn.disabled = false;
+  load();
+});
+
 document.getElementById('btnRefresh').addEventListener('click', () => { if (ACTIVE_TAB === 'tabApi') loadApi(); else load(); });
 load();
 setInterval(() => { if (ACTIVE_TAB === 'tabApi') loadApi(); else load(); }, 5000);

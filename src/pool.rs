@@ -8,6 +8,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
+/// RFC3339 时间戳（本地时区）。
+fn now_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
 /// 账号池：支持导入多份认证 JSON、手动切换选中账号、token 自动刷新、冷却与轮转。
 pub struct Pool {
     inner: RwLock<Inner>,
@@ -163,6 +168,105 @@ impl Pool {
             std::fs::rename(&tmp, &self.active_file)?;
         }
         Ok(())
+    }
+
+    /// 把上游余额合并进账号的积分快照（保留 tasks、signed_today 等原有字段）。
+    pub async fn update_points(&self, id: &str, balance: &crate::upstream::Balance) -> bool {
+        let mut inner = self.inner.write().await;
+        let Some(a) = inner.accounts.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        let mut p = a.points.clone().unwrap_or_else(|| json!({}));
+        if !p.is_object() {
+            p = json!({});
+        }
+        p["available_points"] = json!(balance.available_points);
+        p["available"] = json!(balance.available_points);
+        p["daily"] = json!(balance.daily_points);
+        p["monthly"] = json!(balance.monthly_points);
+        p["reward"] = json!(balance.reward_points);
+        p["topup"] = json!(balance.topup_points);
+        p["checked_at"] = json!(now_rfc3339());
+        a.points = Some(p);
+        true
+    }
+
+    /// 刷新所有账号的积分：只读上游余额接口，结果合并回账号池并落盘。
+    ///
+    /// 多个账号并发拉取，避免账号多时按钮等太久。
+    /// 返回每个账号的结果（余额明细或错误原因）。
+    pub async fn refresh_points(self: &Arc<Self>) -> Vec<Value> {
+        let accounts: Vec<Account> = self.inner.read().await.accounts.clone();
+        let mut tasks = Vec::new();
+        for a in accounts {
+            let this = self.clone();
+            tasks.push(tokio::spawn(async move {
+                let (entry, updated) = this.refresh_one_points(&a).await;
+                (entry, updated)
+            }));
+        }
+        let mut out: Vec<Value> = Vec::new();
+        let mut changed = false;
+        for t in tasks {
+            match t.await {
+                Ok((entry, updated)) => {
+                    changed = changed || updated;
+                    out.push(entry);
+                }
+                Err(e) => logx::warn(&format!("[pool] 警告：刷新积分任务异常：{}", e)),
+            }
+        }
+        // 按账号 id 排序，面板展示顺序稳定
+        out.sort_by_key(|e| {
+            e.get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        });
+        if changed {
+            if let Err(e) = self.persist().await {
+                logx::warn(&format!("[pool] 警告：写回积分失败：{}", e));
+            }
+        }
+        out
+    }
+
+    /// 刷新单个账号的积分，返回（结果 JSON，是否更新了快照）。
+    async fn refresh_one_points(&self, a: &Account) -> (Value, bool) {
+        let mut entry = json!({
+            "id": a.id,
+            "name": a.name,
+            "phone": a.phone,
+        });
+        // 用池里的 token（临期会自动刷新），拿不到就跳过这个账号。
+        let token = match self.token(&a.id, false).await {
+            Ok(t) if !t.is_empty() => t,
+            Ok(_) => {
+                entry["error"] = json!("账号没有可用 token");
+                return (entry, false);
+            }
+            Err(e) => {
+                entry["error"] = json!(e.to_string());
+                return (entry, false);
+            }
+        };
+        match self.upstream.balance(&token).await {
+            Ok(b) => {
+                self.update_points(&a.id, &b).await;
+                entry["available_points"] = json!(b.available_points);
+                entry["wallets"] = json!({
+                    "daily_points": b.daily_points,
+                    "monthly_points": b.monthly_points,
+                    "reward_points": b.reward_points,
+                    "topup_points": b.topup_points,
+                });
+                (entry, true)
+            }
+            Err(e) => {
+                entry["error"] = json!(e.to_string());
+                (entry, false)
+            }
+        }
     }
 
     /// 扫描目录里的 *.json 认证配置并合并进池（启动时 + 手动重扫）。

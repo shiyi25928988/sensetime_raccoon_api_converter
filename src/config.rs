@@ -179,6 +179,9 @@ pub struct Accounts {
     /// 导入时自动校验 token（打一次上游模型目录）
     #[serde(default = "d_true")]
     pub verify_on_import: bool,
+    /// 积分自动刷新间隔（秒，0 = 不自动刷新，只在面板手动刷新）
+    #[serde(default = "d_u64_300")]
+    pub points_refresh_seconds: u64,
 }
 
 impl Default for Accounts {
@@ -193,6 +196,7 @@ impl Default for Accounts {
             max_attempts: d_u64_zero(),
             refresh_on_401: true,
             verify_on_import: true,
+            points_refresh_seconds: d_u64_300(),
         }
     }
 }

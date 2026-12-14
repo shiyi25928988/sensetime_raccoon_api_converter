@@ -318,29 +318,20 @@ pub async fn admin_balance(
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, crate::server::ApiError> {
     crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
-    let views = st.pool.views().await;
-    let mut result = Vec::new();
-    for v in views {
-        let token = st.pool.token_for(&v.id).await;
-        let mut entry = json!({ "id": v.id, "name": v.name, "phone": v.phone });
-        if token.is_empty() {
-            entry["error"] = json!("账号没有可用 token");
-            result.push(entry);
+    // 实时拉上游余额，并回写账号池：面板上显示的积分随之更新。
+    let mut result = st.pool.refresh_points().await;
+    for entry in result.iter_mut() {
+        let id = entry
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if id.is_empty() {
             continue;
         }
-        match st.upstream.balance(&token).await {
-            Ok(b) => {
-                entry["available_points"] = json!(b.available_points);
-                entry["wallets"] = json!({
-                    "daily_points": b.daily_points,
-                    "monthly_points": b.monthly_points,
-                    "reward_points": b.reward_points,
-                    "topup_points": b.topup_points,
-                });
-            }
-            Err(e) => {
-                entry["error"] = json!(e.to_string());
-            }
+        let token = st.pool.token_for(&id).await;
+        if token.is_empty() {
+            continue;
         }
         if let Ok(ent) = st.upstream.entitlement(&token).await {
             let mut sub = serde_json::Map::new();
@@ -354,7 +345,6 @@ pub async fn admin_balance(
             }
             entry["subscription"] = Value::Object(sub);
         }
-        result.push(entry);
     }
     Ok(Json(Value::Array(result)))
 }

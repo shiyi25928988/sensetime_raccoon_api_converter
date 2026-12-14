@@ -130,6 +130,25 @@ async fn main() -> Result<()> {
         });
     }
 
+    // 定期刷新账号积分：面板显示的剩余积分保持接近实时。
+    let points_interval = cfg.accounts.points_refresh_seconds;
+    if points_interval > 0 {
+        let pool2 = pool.clone();
+        tokio::spawn(async move {
+            loop {
+                let results = pool2.refresh_points().await;
+                let ok = results.iter().filter(|r| r.get("error").is_none()).count();
+                logx::info(&format!(
+                    "[points] 已刷新积分：成功 {}/{} 个账号（间隔 {}s）",
+                    ok,
+                    results.len(),
+                    points_interval
+                ));
+                tokio::time::sleep(Duration::from_secs(points_interval)).await;
+            }
+        });
+    }
+
     // 启动签到后台任务。
     if cfg.checkin.enabled {
         let chk2 = chk.clone();

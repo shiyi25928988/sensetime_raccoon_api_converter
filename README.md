@@ -184,6 +184,7 @@ start http://127.0.0.1:3066/admin
 | `max_attempts` | `3` | 一次客户端请求最多尝试几个不同账号。 |
 | `refresh_on_401` | `true` | 收到 401 时强制刷新同账号并重试一次。 |
 | `verify_on_import` | `true` | 导入后自动打一次上游目录验证 token。 |
+| `points_refresh_seconds` | `300` | 积分自动刷新间隔（秒）；`0` = 不自动刷新，只在面板手动刷新。 |
 
 ### `models`
 
@@ -247,7 +248,7 @@ start http://127.0.0.1:3066/admin
 | POST | `/admin/api/accounts/select` | `admin.api_key` | 手动切换：`{"id":"acct-xxx"}`；`{"id":null}` 取消。 |
 | POST | `/admin/api/accounts/{id}/activate` | `admin.api_key` | 手动切换到指定账号。 |
 | POST | `/admin/api/accounts/scan` | `admin.api_key` | 重新扫描 `accounts.dir`。 |
-| GET | `/admin/api/accounts/balance` | `admin.api_key` | 每账号积分与钱包明细。 |
+| GET | `/admin/api/accounts/balance` | `admin.api_key` | 实时拉取每账号积分与钱包明细，并回写账号池（面板「刷新积分」按钮即调它）。 |
 | POST | `/admin/api/accounts/{id}/test` | `admin.api_key` | 用该账号 token 只读打一次上游目录。 |
 | PATCH | `/admin/api/accounts/{id}` | `admin.api_key` | 更新 `name`/`phone`/`priority`/`enabled`/`access_token`/`refresh_token`。 |
 | DELETE | `/admin/api/accounts/{id}` | `admin.api_key` | 删除账号。 |

@@ -27,7 +27,8 @@
     "cooldown_seconds": 600,
     "max_attempts": 3,
     "refresh_on_401": true,
-    "verify_on_import": true           // 导入后打一次上游目录验证 token
+    "verify_on_import": true,          // 导入后打一次上游目录验证 token
+    "points_refresh_seconds": 300      // 积分自动刷新间隔（秒，0 = 不自动刷新）
   },
   "models": {
     "default": "sn-glm-5-3-flash",
