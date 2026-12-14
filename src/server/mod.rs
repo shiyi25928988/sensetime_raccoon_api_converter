@@ -95,6 +95,8 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/accounts/:id/activate", post(admin::admin_activate))
         .route("/admin/api/models", get(models::admin_models))
         .route("/admin/api/requests", get(admin::admin_requests))
+        .route("/admin/api/stats", get(admin::admin_stats))
+        .route("/admin/api/usage/bills", get(admin::admin_bills))
         .route("/admin/api/apiconf", get(admin::admin_apiconf))
         .route("/admin/api/apikey", post(admin::admin_apikey))
         .route("/admin/api/checkin", get(admin::admin_checkin))

@@ -349,6 +349,246 @@ pub async fn admin_balance(
     Ok(Json(Value::Array(result)))
 }
 
+/// 一个维度的用量累加器。
+#[derive(Default, Clone)]
+struct UsageAgg {
+    requests: i64,
+    errors: i64,
+    stream: i64,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    reasoning_tokens: i64,
+    duration_sum: i64,
+    duration_count: i64,
+}
+
+impl UsageAgg {
+    fn push(&mut self, r: &crate::logbuf::RequestLog) {
+        self.requests += 1;
+        if r.status >= 400 || !r.error.is_empty() {
+            self.errors += 1;
+        }
+        if r.stream {
+            self.stream += 1;
+        }
+        self.prompt_tokens += r.prompt_tokens;
+        self.completion_tokens += r.completion_tokens;
+        self.reasoning_tokens += r.reasoning_tokens;
+        if r.duration_ms > 0 {
+            self.duration_sum += r.duration_ms;
+            self.duration_count += 1;
+        }
+    }
+
+    fn avg_duration(&self) -> i64 {
+        if self.duration_count == 0 {
+            0
+        } else {
+            self.duration_sum / self.duration_count
+        }
+    }
+
+    fn total_tokens(&self) -> i64 {
+        self.prompt_tokens + self.completion_tokens
+    }
+}
+
+/// GET /admin/api/stats —— 用量统计（基于进程内请求日志缓冲）。
+///
+/// 统计窗口 = 进程内最近 N 条请求（config log.buffer_size，默认 500），重启后重新计数。
+pub async fn admin_stats(
+    axum::extract::State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> Result<Json<Value>, crate::server::ApiError> {
+    crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
+    let logs = st.logs.snapshot();
+
+    let mut totals = UsageAgg::default();
+    let mut by_model: HashMap<String, UsageAgg> = HashMap::new();
+    let mut by_account: HashMap<String, UsageAgg> = HashMap::new();
+    let mut by_hour: HashMap<String, UsageAgg> = HashMap::new();
+    for r in &logs {
+        totals.push(r);
+        let model = if r.client_model.is_empty() {
+            r.model.clone()
+        } else {
+            r.client_model.clone()
+        };
+        by_model.entry(model).or_default().push(r);
+        let account = if r.account.is_empty() {
+            "(未知)".to_string()
+        } else {
+            r.account.clone()
+        };
+        by_account.entry(account).or_default().push(r);
+        // time 形如 2026-12-14T21:15:26.123+08:00，截到小时
+        if r.time.len() >= 13 {
+            by_hour.entry(r.time[..13].to_string()).or_default().push(r);
+        }
+    }
+
+    // 模型目录：补上显示名与计费倍率
+    let mut meta: HashMap<String, (String, String)> = HashMap::new();
+    for m in st.catalog.models().await {
+        let credits = crate::server::models::credits_of(
+            m.billing_effective_multiplier.or(m.billing_multiplier),
+        );
+        meta.insert(m.id.clone(), (m.display_name.clone(), credits));
+    }
+
+    let mut models_out: Vec<Value> = by_model
+        .into_iter()
+        .map(|(model, a)| {
+            let (display, credits) = meta.get(&model).cloned().unwrap_or_default();
+            json!({
+                "model": model,
+                "display_name": display,
+                "credits": credits,
+                "requests": a.requests,
+                "errors": a.errors,
+                "stream": a.stream,
+                "prompt_tokens": a.prompt_tokens,
+                "completion_tokens": a.completion_tokens,
+                "reasoning_tokens": a.reasoning_tokens,
+                "total_tokens": a.total_tokens(),
+                "avg_duration_ms": a.avg_duration(),
+            })
+        })
+        .collect();
+    models_out.sort_by(|a, b| {
+        let av = a.get("total_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bv = b.get("total_tokens").and_then(|v| v.as_i64()).unwrap_or(0);
+        bv.cmp(&av)
+    });
+
+    let mut accounts_out: Vec<Value> = by_account
+        .into_iter()
+        .map(|(account, a)| {
+            json!({
+                "account": account,
+                "requests": a.requests,
+                "errors": a.errors,
+                "stream": a.stream,
+                "prompt_tokens": a.prompt_tokens,
+                "completion_tokens": a.completion_tokens,
+                "reasoning_tokens": a.reasoning_tokens,
+                "total_tokens": a.total_tokens(),
+                "avg_duration_ms": a.avg_duration(),
+            })
+        })
+        .collect();
+    accounts_out.sort_by(|a, b| {
+        let av = a.get("requests").and_then(|v| v.as_i64()).unwrap_or(0);
+        let bv = b.get("requests").and_then(|v| v.as_i64()).unwrap_or(0);
+        bv.cmp(&av)
+    });
+
+    // 补齐最近 24 小时（没有请求的小时也要占位，图表才连续）
+    let mut hours_out: Vec<Value> = Vec::new();
+    let now = chrono::Local::now();
+    for i in 0..24 {
+        let key = (now - chrono::Duration::hours(23 - i))
+            .format("%Y-%m-%dT%H")
+            .to_string();
+        let a = by_hour.remove(&key).unwrap_or_default();
+        hours_out.push(json!({
+            "hour": key,
+            "requests": a.requests,
+            "errors": a.errors,
+            "prompt_tokens": a.prompt_tokens,
+            "completion_tokens": a.completion_tokens,
+            "total_tokens": a.total_tokens(),
+        }));
+    }
+
+    Ok(Json(json!({
+        "window": {
+            "requests": logs.len(),
+            "capacity": st.logs.capacity(),
+            "started_at": st.started_at,
+        },
+        "totals": {
+            "requests": totals.requests,
+            "errors": totals.errors,
+            "stream": totals.stream,
+            "non_stream": totals.requests - totals.stream,
+            "prompt_tokens": totals.prompt_tokens,
+            "completion_tokens": totals.completion_tokens,
+            "reasoning_tokens": totals.reasoning_tokens,
+            "total_tokens": totals.total_tokens(),
+            "avg_duration_ms": totals.avg_duration(),
+        },
+        "by_model": models_out,
+        "by_account": accounts_out,
+        "by_hour": hours_out,
+    })))
+}
+
+/// GET /admin/api/usage/bills —— 各账号最近的上游积分账单（真实扣费记录）。
+///
+/// 每个账号并发查一次上游账单接口；limit 默认取 config checkin.bills_limit。
+pub async fn admin_bills(
+    axum::extract::State(st): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
+) -> Result<Json<Value>, crate::server::ApiError> {
+    crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
+    let limit = q
+        .get("limit")
+        .and_then(|l| l.parse::<u64>().ok())
+        .unwrap_or(st.cfg.checkin.bills_limit)
+        .min(100);
+
+    let views = st.pool.views().await;
+    let mut tasks = Vec::new();
+    for v in views {
+        let up = st.upstream.clone();
+        let pool = st.pool.clone();
+        let id = v.id.clone();
+        let name = v.name.clone();
+        tasks.push(tokio::spawn(async move {
+            let mut entry = json!({ "id": id, "name": name, "bills": [], "points_total": 0 });
+            let token = pool.token_for(&id).await;
+            if token.is_empty() {
+                entry["error"] = json!("账号没有可用 token");
+                return entry;
+            }
+            match up.bills(&token, limit).await {
+                Ok(bills) => {
+                    let mut total = 0i64;
+                    let mut list = Vec::new();
+                    for b in &bills {
+                        total += b.points;
+                        list.push(json!({
+                            "time": b.created_at,
+                            "event_name": b.event_name,
+                            "biz_type": b.biz_type,
+                            "client_type": b.client_type,
+                            "points": b.points,
+                        }));
+                    }
+                    entry["points_total"] = json!(total);
+                    entry["bills"] = Value::Array(list);
+                }
+                Err(e) => {
+                    entry["error"] = json!(e.to_string());
+                }
+            }
+            entry
+        }));
+    }
+
+    let mut result = Vec::new();
+    for t in tasks {
+        match t.await {
+            Ok(v) => result.push(v),
+            Err(e) => result.push(json!({ "error": e.to_string() })),
+        }
+    }
+    Ok(Json(Value::Array(result)))
+}
+
 /// GET /admin/api/requests?limit=N
 pub async fn admin_requests(
     axum::extract::State(st): State<AppState>,

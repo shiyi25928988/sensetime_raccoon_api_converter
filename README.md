@@ -254,6 +254,8 @@ start http://127.0.0.1:3066/admin
 | DELETE | `/admin/api/accounts/{id}` | `admin.api_key` | 删除账号。 |
 | GET | `/admin/api/models` | `admin.api_key` | 模型目录条目。 |
 | GET | `/admin/api/requests?limit=N` | `admin.api_key` | 最近 N 条请求日志。 |
+| GET | `/admin/api/stats` | `admin.api_key` | 用量统计：总量、按模型、按账号、近 24 小时分桶（口径=进程内请求日志缓冲）。 |
+| GET | `/admin/api/usage/bills?limit=N` | `admin.api_key` | 各账号最近的上游积分账单（真实扣费记录），默认条数取 `checkin.bills_limit`。 |
 | GET | `/admin/api/checkin` | `admin.api_key` | 每账号的签到状态与历史。 |
 | POST | `/admin/api/checkin/run` | `admin.api_key` | 立即触发一次签到。 |
 | GET | `/admin/api/apiconf` | `admin.api_key` | 对外接入信息：Base URL、token、模型列表、端点清单（面板「API 配置」页签的数据源）。 |
@@ -319,6 +321,21 @@ Windows 下运行会在**右下角通知区域**放一个浣熊图标，同时�
 - 启动失败（例如配置写错）会弹一个错误提示框，而不是只在控制台里一闪而过。
 
 ---
+
+## 管理面板的「用量统计」页签
+
+面板第三个页签，用来看用量：
+
+| 区块 | 内容 |
+|---|---|
+| 统计栏 | 请求数、错误数、输入/输出/推理 token、总 token、平均耗时、统计窗口 |
+| 按模型 | 各模型的请求数、token 拆分、平均耗时、计费倍率（来自上游目录） |
+| 按账号 | 各账号的请求数、token、错误数、平均耗时 |
+| 近 24 小时请求量 | 按小时分桶的请求量柱状图（无请求的小时也占位） |
+| 上游积分消费 | 「拉取上游账单」按账号查上游积分账单：负数是消耗，正数是发放 |
+
+> 本地统计口径 = 进程内请求日志缓冲（`log.buffer_size`，默认 500 条），服务重启后重新计数；
+> 积分消费来自上游账单，是真实扣费，两者口径不同。
 
 ## 管理面板的「API 配置」页签
 

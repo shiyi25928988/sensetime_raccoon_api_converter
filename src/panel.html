@@ -58,6 +58,10 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 .chips{display:flex;flex-wrap:wrap;gap:8px}
 .chip{background:var(--panel2);border:1px solid var(--line);border-radius:99px;padding:4px 11px;font-size:12px}
 .sub{margin:0 0 10px;color:var(--muted);font-size:12px}
+.bars{display:flex;align-items:flex-end;gap:3px;height:130px;padding:8px 0 24px}
+.bars .b{flex:1;min-width:4px;background:linear-gradient(180deg,var(--accent),rgba(79,140,255,.22));border-radius:3px 3px 0 0;position:relative}
+.bars .b:hover{background:var(--accent)}
+.bars .b em{position:absolute;bottom:-20px;left:0;right:0;text-align:center;font-style:normal;font-size:10px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -74,6 +78,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 
   <div class="tabs" id="tabs">
     <button class="tab active" data-tab="tabAccounts">账号与状态</button>
+    <button class="tab" data-tab="tabStats">用量统计</button>
     <button class="tab" data-tab="tabApi">API 配置</button>
   </div>
 
@@ -129,6 +134,47 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
     <div class="card">
       <h2>最近请求</h2>
       <div class="scroll"><table><thead><tr><th>时间</th><th>模型</th><th>账号</th><th>状态</th><th>流式</th><th>耗时</th><th>token</th><th>错误</th></tr></thead><tbody id="reqBody"></tbody></table></div>
+    </div>
+  </div>
+
+  <div class="tabpane" id="tabStats">
+    <div class="card">
+      <div class="bar" id="statsBar"></div>
+      <p class="hint">本地统计口径：进程内最近若干条请求日志（服务重启后重新计数）；积分消费来自上游账单，是真实扣费。</p>
+    </div>
+
+    <div class="card">
+      <h2>按模型</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>模型</th><th>计费倍率</th><th>请求</th><th>错误</th><th>输入 token</th><th>输出 token</th><th>推理 token</th><th>总 token</th><th>平均耗时</th></tr></thead>
+        <tbody id="statsModelBody"><tr><td colspan="9" style="color:var(--muted)">加载中…</td></tr></tbody>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h2>按账号</h2>
+      <div class="scroll"><table>
+        <thead><tr><th>账号</th><th>请求</th><th>错误</th><th>输入 token</th><th>输出 token</th><th>总 token</th><th>平均耗时</th></tr></thead>
+        <tbody id="statsAccountBody"><tr><td colspan="7" style="color:var(--muted)">加载中…</td></tr></tbody>
+      </table></div>
+    </div>
+
+    <div class="card">
+      <h2>近 24 小时请求量</h2>
+      <div class="bars" id="statsHours"></div>
+    </div>
+
+    <div class="card">
+      <h2>上游积分消费</h2>
+      <div class="row">
+        <button id="btnBills">拉取上游账单</button>
+        <span class="hint">按账号查询上游积分账单（真实扣费记录，与上面的本地 token 统计口径不同）</span>
+      </div>
+      <div class="msg" id="billsMsg"></div>
+      <div class="scroll"><table>
+        <thead><tr><th>账号</th><th>时间</th><th>事件</th><th>业务类型</th><th>积分</th></tr></thead>
+        <tbody id="billsBody"><tr><td colspan="5" style="color:var(--muted)">点上面的按钮拉取</td></tr></tbody>
+      </table></div>
     </div>
   </div>
 
@@ -372,7 +418,57 @@ function showTab(id){
   ACTIVE_TAB = id;
   document.querySelectorAll('.tab').forEach(b => b.classList.toggle('active', b.dataset.tab === id));
   document.querySelectorAll('.tabpane').forEach(p => p.classList.toggle('active', p.id === id));
-  if (id === 'tabApi') loadApi(); else load();
+  if (id === 'tabApi') loadApi();
+  else if (id === 'tabStats') loadStats();
+  else load();
+}
+
+async function loadStats(){
+  try{
+    const r = await api('/admin/api/stats');
+    const t = r.totals || {};
+    const w = r.window || {};
+    document.getElementById('statsBar').innerHTML =
+      '<div class="stat">请求数<b>'+num(t.requests)+'</b></div>' +
+      '<div class="stat">错误数<b>'+num(t.errors)+'</b></div>' +
+      '<div class="stat">输入 token<b>'+num(t.prompt_tokens)+'</b></div>' +
+      '<div class="stat">输出 token<b>'+num(t.completion_tokens)+'</b></div>' +
+      '<div class="stat">推理 token<b>'+num(t.reasoning_tokens)+'</b></div>' +
+      '<div class="stat">总 token<b>'+num(t.total_tokens)+'</b></div>' +
+      '<div class="stat">平均耗时<b>'+num(t.avg_duration_ms)+'ms</b></div>' +
+      '<div class="stat">统计窗口<b>'+num(w.requests)+'/'+num(w.capacity)+'</b></div>';
+
+    document.getElementById('statsModelBody').innerHTML = (r.by_model||[]).map(m =>
+      '<tr><td><code>'+esc(m.model)+'</code>'+(m.display_name?'<div style="color:var(--muted);font-size:11px">'+esc(m.display_name)+'</div>':'')+'</td>' +
+      '<td>'+esc(m.credits||'-')+'</td>' +
+      '<td>'+num(m.requests)+'</td>' +
+      '<td>'+(m.errors?('<span class="badge err">'+m.errors+'</span>'):'0')+'</td>' +
+      '<td>'+num(m.prompt_tokens)+'</td>' +
+      '<td>'+num(m.completion_tokens)+'</td>' +
+      '<td>'+num(m.reasoning_tokens)+'</td>' +
+      '<td>'+num(m.total_tokens)+'</td>' +
+      '<td>'+num(m.avg_duration_ms)+'ms</td></tr>').join('')
+      || '<tr><td colspan="9" style="color:var(--muted)">暂无数据</td></tr>';
+
+    document.getElementById('statsAccountBody').innerHTML = (r.by_account||[]).map(a =>
+      '<tr><td><code>'+esc(a.account)+'</code></td>' +
+      '<td>'+num(a.requests)+'</td>' +
+      '<td>'+(a.errors?('<span class="badge err">'+a.errors+'</span>'):'0')+'</td>' +
+      '<td>'+num(a.prompt_tokens)+'</td>' +
+      '<td>'+num(a.completion_tokens)+'</td>' +
+      '<td>'+num(a.total_tokens)+'</td>' +
+      '<td>'+num(a.avg_duration_ms)+'ms</td></tr>').join('')
+      || '<tr><td colspan="7" style="color:var(--muted)">暂无数据</td></tr>';
+
+    const hours = r.by_hour||[];
+    const maxH = Math.max(1, ...hours.map(h=>h.requests||0));
+    const step = Math.max(1, Math.ceil(hours.length/6));
+    document.getElementById('statsHours').innerHTML = hours.map((h,i) =>
+      '<div class="b" style="height:'+Math.max(2, Math.round((h.requests||0)/maxH*100))+'%" title="'+esc(h.hour)+' · '+(h.requests||0)+' 次 · '+num(h.total_tokens)+' token">' +
+      (i%step===0 ? '<em>'+esc(String(h.hour).slice(11,13))+':00</em>' : '')+'</div>').join('');
+  }catch(e){
+    document.getElementById('statsBar').innerHTML = '<div class="stat" style="color:var(--err)">统计接口不可用：'+esc(e.message)+'</div>';
+  }
 }
 document.getElementById('tabs').addEventListener('click', ev => {
   const b = ev.target.closest('.tab'); if (!b) return;
@@ -478,9 +574,46 @@ document.getElementById('btnPoints').addEventListener('click', async () => {
   load();
 });
 
-document.getElementById('btnRefresh').addEventListener('click', () => { if (ACTIVE_TAB === 'tabApi') loadApi(); else load(); });
+document.getElementById('btnBills').addEventListener('click', async () => {
+  const msg = document.getElementById('billsMsg');
+  const btn = document.getElementById('btnBills');
+  btn.disabled = true;
+  msg.className = 'msg';
+  msg.textContent = '正在查询各账号的上游账单…';
+  try {
+    const r = await api('/admin/api/usage/bills?limit=20');
+    const rows = [];
+    let used = 0, granted = 0;
+    (r||[]).forEach(acc => {
+      if (acc.error) {
+        rows.push('<tr><td>'+esc(acc.name||acc.id||'-')+'</td><td colspan="4" style="color:var(--err)">'+esc(acc.error)+'</td></tr>');
+        return;
+      }
+      (acc.bills||[]).forEach(b => {
+        rows.push('<tr><td>'+esc(acc.name||acc.id||'-')+'</td><td>'+esc(b.time||'-')+'</td><td>'+esc(b.event_name||'-')+'</td><td>'+esc(b.biz_type||'-')+'</td><td>'+num(b.points)+'</td></tr>');
+        if ((b.points||0) < 0) { used += -(b.points||0); } else { granted += (b.points||0); }
+      });
+    });
+    document.getElementById('billsBody').innerHTML = rows.join('') || '<tr><td colspan="5" style="color:var(--muted)">暂无账单</td></tr>';
+    msg.className = 'msg ok';
+    msg.textContent = '已查询 '+(r||[]).length+' 个账号的上游账单：消耗 '+used+' 积分，发放 '+granted+' 积分';
+  } catch(e){
+    msg.className = 'msg err';
+    msg.textContent = '拉取失败：'+e.message;
+  }
+  btn.disabled = false;
+});
+document.getElementById('btnRefresh').addEventListener('click', () => {
+  if (ACTIVE_TAB === 'tabApi') loadApi();
+  else if (ACTIVE_TAB === 'tabStats') loadStats();
+  else load();
+});
 load();
-setInterval(() => { if (ACTIVE_TAB === 'tabApi') loadApi(); else load(); }, 5000);
+setInterval(() => {
+  if (ACTIVE_TAB === 'tabApi') loadApi();
+  else if (ACTIVE_TAB === 'tabStats') loadStats();
+  else load();
+}, 5000);
 </script>
 </body>
 </html>

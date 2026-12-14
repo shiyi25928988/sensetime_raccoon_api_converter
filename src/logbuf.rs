@@ -67,6 +67,17 @@ impl LogBuffer {
         }
     }
 
+    /// 拷贝缓冲里的全部记录（统计聚合用，保留结构化字段）。
+    pub fn snapshot(&self) -> Vec<RequestLog> {
+        let g = self.items.lock().unwrap();
+        g.iter().cloned().collect()
+    }
+
+    /// 缓冲区容量（统计窗口上限）。
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     pub fn last(&self, limit: usize) -> Vec<Value> {
         let g = self.items.lock().unwrap();
         let skip = g.len().saturating_sub(limit);
