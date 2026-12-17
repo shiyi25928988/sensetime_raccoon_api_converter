@@ -200,7 +200,13 @@ def claim_one(browser, job: dict, ua: str) -> dict:
     page.on("response", on_response)
     try:
         page.goto(ORIGIN + "/work/home", wait_until="domcontentloaded", timeout=60000)
-        page.wait_for_timeout(6000)
+        # 「今日积分待领取」弹窗是异步渲染的（要等用户设置接口回来才出现），
+        # 固定等 6 秒经常赶不上，页面里就没有「领取积分」按钮了。
+        # 这里显式等按钮出现，最多等 25 秒。
+        try:
+            page.wait_for_selector("text=领取积分", timeout=25000)
+        except Exception:
+            pass
         dismiss_popups(page)
         # 关掉可能还开的浮层（按 Esc）
         try:
