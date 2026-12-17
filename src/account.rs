@@ -374,3 +374,16 @@ pub struct AccountView {
     /// 当前绑定到该账号的有效会话数
     pub sessions: usize,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_id_hides_phone_in_legacy_ids() {
+        assert_eq!(mask_id("acct-13812345678"), "acct-138****5678");
+        assert_eq!(mask_id("n3"), "n3");
+        assert_eq!(mask_id("user-12345"), "user-12345");
+        assert_eq!(mask_id(""), "");
+    }
+}
