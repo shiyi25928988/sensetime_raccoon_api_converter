@@ -371,7 +371,7 @@ async function load(){
         : '';
       const ptTip = ['daily','monthly','reward','topup'].filter(k=>pt[k]!=null).map(k=>k+' '+pt[k]).join(' · ');
       return '<tr>' +
-        '<td>'+esc(a.name)+'<div style="color:var(--muted);font-size:11px">'+esc(a.id)+'</div></td>' +
+        '<td>'+esc(a.name)+'<div style="color:var(--muted);font-size:11px">'+esc(a.id_label||a.id)+'</div></td>' +
         '<td>'+esc(a.phone||'-')+'</td>' +
         '<td>'+state+'</td>' +
         '<td>'+(a.in_pool_effective?'<span class="badge ok">池内</span>':'<span class="badge">池外</span>')+'</td>' +

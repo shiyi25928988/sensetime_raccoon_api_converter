@@ -340,7 +340,8 @@ pub fn mask_phone(phone: &str) -> String {
     format!("{}****{}", head, tail)
 }
 
-/// 账号 id 的日志形态：由手机号派生的 id（`acct-<手机号>`）把手机号部分脱敏，其余原样。
+/// 账号 id 的对外形态（日志、接口响应、错误信息）：由手机号派生的 id（`acct-<手机号>`）
+/// 把手机号部分脱敏，其余（`n3`、`user-xxx`）原样。
 pub fn mask_id(id: &str) -> String {
     match id.strip_prefix("acct-") {
         Some(rest) if rest.chars().all(|c| c.is_ascii_digit()) => format!("acct-{}", mask_phone(rest)),
@@ -373,6 +374,8 @@ pub struct AccountView {
     pub has_password: bool,
     /// 当前绑定到该账号的有效会话数
     pub sessions: usize,
+    /// 对外展示用的 id（旧格式 `acct-<手机号>` 已脱敏）
+    pub id_label: String,
 }
 
 #[cfg(test)]

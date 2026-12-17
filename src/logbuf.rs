@@ -1,3 +1,4 @@
+use crate::account::mask_id;
 use serde_json::Value;
 use std::collections::VecDeque;
 
@@ -27,7 +28,7 @@ impl RequestLog {
             "path": self.path,
             "model": self.model,
             "client_model": self.client_model,
-            "account": self.account,
+            "account": mask_id(&self.account),
             "status": self.status,
             "stream": self.stream,
             "duration_ms": self.duration_ms,

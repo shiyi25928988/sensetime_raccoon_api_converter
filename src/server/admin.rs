@@ -1,4 +1,4 @@
-use crate::account::Account;
+use crate::account::{mask_id, Account};
 use crate::app::AppState;
 use crate::logx;
 use axum::extract::{Multipart, Path, State};
@@ -165,14 +165,14 @@ async fn import_files(
             if imported_names.iter().any(|n| *n == view.source) {
                 match st.pool.test_token(&view.id).await {
                     Ok((status, models)) => verified.push(json!({
-                        "id": view.id,
+                        "id": view.id_label,
                         "name": view.name,
                         "ok": true,
                         "status": status,
                         "models": models,
                     })),
                     Err(e) => verified.push(json!({
-                        "id": view.id,
+                        "id": view.id_label,
                         "name": view.name,
                         "ok": false,
                         "error": e.to_string(),
@@ -274,21 +274,21 @@ pub async fn admin_balance(
             continue;
         }
         let token = st.pool.token_for(&id).await;
-        if token.is_empty() {
-            continue;
-        }
-        if let Ok(ent) = st.upstream.entitlement(&token).await {
-            let mut sub = serde_json::Map::new();
-            if let Some(office) = ent.get("office") {
-                if let Some(p) = office.get("pro_enable") {
-                    sub.insert("office_pro_enable".into(), p.clone());
+        if !token.is_empty() {
+            if let Ok(ent) = st.upstream.entitlement(&token).await {
+                let mut sub = serde_json::Map::new();
+                if let Some(office) = ent.get("office") {
+                    if let Some(p) = office.get("pro_enable") {
+                        sub.insert("office_pro_enable".into(), p.clone());
+                    }
+                    if let Some(p) = office.get("active_plan").and_then(|p| p.get("type")) {
+                        sub.insert("office_active_plan_type".into(), p.clone());
+                    }
                 }
-                if let Some(p) = office.get("active_plan").and_then(|p| p.get("type")) {
-                    sub.insert("office_active_plan_type".into(), p.clone());
-                }
+                entry["subscription"] = Value::Object(sub);
             }
-            entry["subscription"] = Value::Object(sub);
         }
+        entry["id"] = json!(mask_id(&id));
     }
     Ok(Json(Value::Array(result)))
 }
@@ -363,7 +363,7 @@ pub async fn admin_stats(
         let account = if r.account.is_empty() {
             "(未知)".to_string()
         } else {
-            r.account.clone()
+            mask_id(&r.account)
         };
         by_account.entry(account).or_default().push(r);
         // time 形如 2026-12-14T21:15:26.123+08:00，截到小时
@@ -492,7 +492,7 @@ pub async fn admin_bills(
         let id = v.id.clone();
         let name = v.name.clone();
         tasks.push(tokio::spawn(async move {
-            let mut entry = json!({ "id": id, "name": name, "bills": [], "points_total": 0 });
+            let mut entry = json!({ "id": mask_id(&id), "name": name, "bills": [], "points_total": 0 });
             let token = pool.token_for(&id).await;
             if token.is_empty() {
                 entry["error"] = json!("账号没有可用 token");

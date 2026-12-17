@@ -491,7 +491,7 @@ impl Checkin {
         let mut out = Vec::new();
         for pv in pool_views {
             let mut v = json!({
-                "id": pv.id,
+                "id": pv.id_label,
                 "name": pv.name,
                 "history": [],
             });

@@ -428,6 +428,7 @@ impl Pool {
                     in_pool_effective: self.in_pool(a),
                     has_password: !a.password.is_empty(),
                     sessions: counts.get(&a.id).copied().unwrap_or(0),
+                    id_label: mask_id(&a.id),
                 }
             })
             .collect()
@@ -558,7 +559,7 @@ impl Pool {
                 .accounts
                 .iter()
                 .find(|a| a.id == id)
-                .ok_or_else(|| anyhow!("账号 {} 不存在", id))?;
+                .ok_or_else(|| anyhow!("账号 {} 不存在", mask_id(id)))?;
             (a.access_token.clone(), a.expires_at, Self::can_login(a))
         };
         let mut need = force || self.needs_relogin(&token, expires_at, Self::now_ms());
@@ -596,7 +597,7 @@ impl Pool {
                 .accounts
                 .iter()
                 .find(|a| a.id == id)
-                .ok_or_else(|| anyhow!("账号 {} 不存在", id))?;
+                .ok_or_else(|| anyhow!("账号 {} 不存在", mask_id(id)))?;
             (
                 a.access_token.clone(),
                 a.expires_at,
@@ -734,7 +735,7 @@ impl Pool {
             let found = inner.accounts.iter_mut().find(|a| a.id == id);
             let a = match found {
                 Some(a) => a,
-                None => return Err(anyhow!("账号 {} 不存在", id)),
+                None => return Err(anyhow!("账号 {} 不存在", mask_id(id))),
             };
             for (k, v) in obj {
                 match k.as_str() {
@@ -789,7 +790,7 @@ impl Pool {
             let before = inner.accounts.len();
             inner.accounts.retain(|a| a.id != id);
             if inner.accounts.len() == before {
-                return Err(anyhow!("账号 {} 不存在", id));
+                return Err(anyhow!("账号 {} 不存在", mask_id(id)));
             }
         }
         self.persist().await
@@ -803,7 +804,7 @@ impl Pool {
                 .accounts
                 .iter()
                 .find(|a| a.id == id)
-                .ok_or_else(|| anyhow!("账号 {} 不存在", id))?;
+                .ok_or_else(|| anyhow!("账号 {} 不存在", mask_id(id)))?;
             a.access_token.clone()
         };
         if token.is_empty() {
