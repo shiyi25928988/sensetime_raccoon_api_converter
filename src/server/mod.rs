@@ -84,7 +84,6 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/accounts", get(admin::admin_accounts))
         .route("/admin/api/accounts/import", post(admin::admin_import))
         .route("/admin/api/accounts/import_json", post(admin::admin_import_json))
-        .route("/admin/api/accounts/select", post(admin::admin_select))
         .route("/admin/api/accounts/scan", post(admin::admin_scan))
         .route("/admin/api/accounts/balance", get(admin::admin_balance))
         .route(
@@ -92,7 +91,6 @@ pub fn router(state: AppState) -> Router {
             patch(admin::admin_update).delete(admin::admin_delete),
         )
         .route("/admin/api/accounts/:id/test", post(admin::admin_test))
-        .route("/admin/api/accounts/:id/activate", post(admin::admin_activate))
         .route("/admin/api/models", get(models::admin_models))
         .route("/admin/api/requests", get(admin::admin_requests))
         .route("/admin/api/stats", get(admin::admin_stats))
@@ -108,6 +106,19 @@ pub fn router(state: AppState) -> Router {
     }
     r.layer(axum::extract::DefaultBodyLimit::max(max_body))
         .with_state(state)
+}
+
+/// 取请求的 session id：先 `X-Session-Id` 请求头，再 OpenAI 请求体的 `user` 字段
+/// （/v1/messages 没有 `user`，只认请求头）。都没有或非法返回 None（按无会话轮询）。
+pub fn session_id(headers: &axum::http::HeaderMap, body: &[u8]) -> Option<String> {
+    let from_header = crate::sessions::normalize(
+        headers.get("x-session-id").and_then(|v| v.to_str().ok()),
+    );
+    if from_header.is_some() {
+        return from_header;
+    }
+    let v = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    crate::sessions::normalize(v.get("user").and_then(|u| u.as_str()))
 }
 
 /// /v1 的 Bearer 鉴权（api_key 为空则不校验）。
@@ -201,8 +212,6 @@ async fn healthz(axum::extract::State(st): axum::extract::State<AppState>) -> Js
         "uptime_seconds": st.uptime_seconds(),
         "accounts": { "total": total, "available": available },
         "models": st.catalog.count().await,
-        "strategy": st.pool.strategy(),
-        "selected": st.pool.selected().await,
     }))
 }
 

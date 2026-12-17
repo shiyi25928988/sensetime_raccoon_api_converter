@@ -7,10 +7,19 @@ fn d_llm_base() -> String { "https://xiaohuanxiong.com/api/web/llm/v2".into() }
 fn d_auth_base() -> String { "https://xiaohuanxiong.com/api/web/auth/v1".into() }
 fn d_points_base() -> String { "https://xiaohuanxiong.com/api/web/points/v1".into() }
 fn d_origin() -> String { "https://xiaohuanxiong.com".into() }
-fn d_strategy() -> String { "manual".into() }
+fn d_sessions_file() -> String { "./data/sessions.json".into() }
+fn d_session_ttl() -> u64 { 604800 }
+fn d_relogin_margin() -> u64 { 3600 }
+fn d_maintenance() -> u64 { 21600 }
+fn d_login_backoff() -> u64 { 1800 }
+fn d_login_timeout() -> u64 { 20 }
+fn d_nightly_margin() -> u64 { 604800 }
+fn d_pool_exclude() -> Vec<String> { vec!["n0".into(), "n1".into()] }
+fn d_python() -> String { "python".into() }
+fn d_claim_script() -> String { "./scripts/claim_daily.py".into() }
+fn d_checkin_timeout() -> u64 { 2400 }
 fn d_dir() -> String { "./data/accounts".into() }
 fn d_pool_file() -> String { "./data/accounts.json".into() }
-fn d_active_file() -> String { "./data/active.json".into() }
 fn d_checkin_time() -> String { "00:01".into() }
 fn d_checkin_hist() -> String { "./data/checkin.json".into() }
 fn d_catalog_file() -> String { "./data/model_catalog.json".into() }
@@ -105,8 +114,11 @@ pub struct Upstream {
     pub response_header_timeout_seconds: u64,
     #[serde(default = "d_u64_zero")]
     pub request_timeout_seconds: u64,
-    #[serde(default = "d_u64_30")]
-    pub refresh_timeout_seconds: u64,
+    /// 已废弃：token 不再走 refresh，密码重登的超时见 login_timeout_seconds
+    #[serde(default)]
+    pub refresh_timeout_seconds: Option<u64>,
+    #[serde(default = "d_login_timeout")]
+    pub login_timeout_seconds: u64,
     #[serde(default = "d_u64_10")]
     pub catalog_timeout_seconds: u64,
     #[serde(default = "d_u64_20")]
@@ -133,7 +145,8 @@ impl Default for Upstream {
             connect_timeout_seconds: d_u64_30(),
             response_header_timeout_seconds: d_u64_120(),
             request_timeout_seconds: d_u64_zero(),
-            refresh_timeout_seconds: d_u64_30(),
+            refresh_timeout_seconds: None,
+            login_timeout_seconds: d_login_timeout(),
             catalog_timeout_seconds: d_u64_10(),
             balance_timeout_seconds: d_u64_20(),
             bills_timeout_seconds: d_u64_25(),
@@ -147,9 +160,9 @@ impl Default for Upstream {
 
 /// 账号池配置。
 ///
-/// strategy = "manual"      手动切换：只使用面板里选中的账号（不可用时回退到其它可用账号）
-/// strategy = "round_robin" 在可用账号间轮转
-/// strategy = "priority"    按 priority 升序（数值越小越优先）
+/// 选号规则：请求带 session id（`X-Session-Id` 头，或 OpenAI 请求体的 `user`）时粘性分配——
+/// 同一 session 恒拿同一账号，直到映射过期（session_ttl_seconds）；新 session 分给池内绑定最少的账号。
+/// 不带 session id 的请求在池内账号间纯轮询，不建映射。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Accounts {
@@ -160,13 +173,39 @@ pub struct Accounts {
     #[serde(default = "d_dir")]
     pub dir: String,
     /// 手动切换状态落盘文件
-    #[serde(default = "d_active_file")]
-    pub active_file: String,
-    #[serde(default = "d_strategy")]
-    pub strategy: String,
-    /// 过期前多久主动刷新 token（秒）
-    #[serde(default = "d_u64_300")]
-    pub refresh_margin_seconds: u64,
+    /// 会话映射落盘文件
+    #[serde(default = "d_sessions_file")]
+    pub sessions_file: String,
+    /// 会话映射有效期（秒）：自首次绑定起算，过期后重新分配
+    #[serde(default = "d_session_ttl")]
+    pub session_ttl_seconds: u64,
+    /// 不进轮转池的账号 id
+    #[serde(default = "d_pool_exclude")]
+    pub pool_exclude_ids: Vec<String>,
+    /// token 剩余不足这么久时，使用前先密码重登（秒）
+    #[serde(default = "d_relogin_margin")]
+    pub relogin_margin_seconds: u64,
+    /// 维护任务：token 剩余不足这么久就重登（秒，默认 7 天）
+    #[serde(default = "d_nightly_margin")]
+    pub nightly_relogin_margin_seconds: u64,
+    /// 维护任务间隔（秒）：清理过期会话 + 临期重登
+    #[serde(default = "d_maintenance")]
+    pub maintenance_seconds: u64,
+    /// 密码登录被拒后的退避时长（秒）
+    #[serde(default = "d_login_backoff")]
+    pub login_backoff_seconds: u64,
+    /// 已废弃：不再有手动切换，轮转按会话粘性分配
+    #[serde(default)]
+    pub active_file: Option<String>,
+    /// 已废弃：不再有 manual / round_robin / priority 策略
+    #[serde(default)]
+    pub strategy: Option<String>,
+    /// 已废弃：token 改为密码重登，阈值见 relogin_margin_seconds
+    #[serde(default)]
+    pub refresh_margin_seconds: Option<u64>,
+    /// 已废弃：401 一律强制重登并重试一次
+    #[serde(default)]
+    pub refresh_on_401: Option<bool>,
     /// 上游 429/5xx 后该账号冷却时长（秒）
     #[serde(default = "d_u64_600")]
     pub cooldown_seconds: u64,
@@ -174,8 +213,6 @@ pub struct Accounts {
     #[serde(default = "d_u64_zero")]
     pub max_attempts: u64,
     /// 收到 401 时强制刷新同账号并重试一次
-    #[serde(default = "d_true")]
-    pub refresh_on_401: bool,
     /// 导入时自动校验 token（打一次上游模型目录）
     #[serde(default = "d_true")]
     pub verify_on_import: bool,
@@ -189,12 +226,19 @@ impl Default for Accounts {
         Self {
             file: d_pool_file(),
             dir: d_dir(),
-            active_file: d_active_file(),
-            strategy: d_strategy(),
-            refresh_margin_seconds: d_u64_300(),
+            sessions_file: d_sessions_file(),
+            session_ttl_seconds: d_session_ttl(),
+            pool_exclude_ids: d_pool_exclude(),
+            relogin_margin_seconds: d_relogin_margin(),
+            nightly_relogin_margin_seconds: d_nightly_margin(),
+            maintenance_seconds: d_maintenance(),
+            login_backoff_seconds: d_login_backoff(),
+            active_file: None,
+            strategy: None,
+            refresh_margin_seconds: None,
+            refresh_on_401: None,
             cooldown_seconds: d_u64_600(),
             max_attempts: d_u64_zero(),
-            refresh_on_401: true,
             verify_on_import: true,
             points_refresh_seconds: d_u64_300(),
         }
@@ -270,8 +314,27 @@ pub struct Checkin {
     pub time: String,
     #[serde(default = "d_true")]
     pub on_start: bool,
-    #[serde(default = "d_true")]
-    pub verify_bills: bool,
+    /// 已废弃：签到改由 Python 脚本完成，成功与否看脚本结果
+    #[serde(default)]
+    pub verify_bills: Option<bool>,
+    /// 运行签到脚本的解释器
+    #[serde(default = "d_python")]
+    pub python: String,
+    /// 签到脚本路径
+    #[serde(default = "d_claim_script")]
+    pub script: String,
+    /// Chrome 可执行文件路径；空 = 自动探测（或环境变量 XHX_CHROME_PATH）
+    #[serde(default)]
+    pub chrome_path: String,
+    /// 签到浏览器 UA；空 = 按平台取真实桌面 Chrome 的 UA
+    #[serde(default)]
+    pub user_agent: String,
+    /// 签到脚本整体超时（秒），超时杀掉子进程
+    #[serde(default = "d_checkin_timeout")]
+    pub timeout_seconds: u64,
+    /// 签到脚本的工作目录；空 = 服务当前目录
+    #[serde(default)]
+    pub workdir: String,
     #[serde(default = "d_bills_limit")]
     pub bills_limit: u64,
     #[serde(default = "d_retry_interval")]
@@ -282,9 +345,9 @@ pub struct Checkin {
     pub history_file: String,
     #[serde(default = "d_history_days")]
     pub history_days: u64,
-    /// 账号之间的串行间隔（毫秒）
-    #[serde(default = "d_u64_zero")]
-    pub spacing_ms: u64,
+    /// 已废弃：账号由脚本一次批量处理，不再逐个串行
+    #[serde(default)]
+    pub spacing_ms: Option<u64>,
 }
 
 impl Default for Checkin {
@@ -293,13 +356,19 @@ impl Default for Checkin {
             enabled: true,
             time: d_checkin_time(),
             on_start: true,
-            verify_bills: true,
+            verify_bills: None,
+            python: d_python(),
+            script: d_claim_script(),
+            chrome_path: String::new(),
+            user_agent: String::new(),
+            timeout_seconds: d_checkin_timeout(),
+            workdir: String::new(),
             bills_limit: d_bills_limit(),
             retry_interval_minutes: d_retry_interval(),
             max_attempts_per_day: d_max_attempts(),
             history_file: d_checkin_hist(),
             history_days: d_history_days(),
-            spacing_ms: 0,
+            spacing_ms: None,
         }
     }
 }
@@ -314,6 +383,23 @@ impl Config {
         Ok(cfg)
     }
 
+    /// 配置里仍写着、但已废弃不生效的键（启动时提示）。
+    pub fn deprecated_keys(&self) -> Vec<&'static str> {
+        [
+            (self.accounts.active_file.is_some(), "accounts.active_file"),
+            (self.accounts.strategy.is_some(), "accounts.strategy"),
+            (self.accounts.refresh_margin_seconds.is_some(), "accounts.refresh_margin_seconds"),
+            (self.accounts.refresh_on_401.is_some(), "accounts.refresh_on_401"),
+            (self.upstream.refresh_timeout_seconds.is_some(), "upstream.refresh_timeout_seconds"),
+            (self.checkin.verify_bills.is_some(), "checkin.verify_bills"),
+            (self.checkin.spacing_ms.is_some(), "checkin.spacing_ms"),
+        ]
+        .into_iter()
+        .filter(|(set, _)| *set)
+        .map(|(_, name)| name)
+        .collect()
+    }
+
     fn validate(&self) -> Result<()> {
         if self.listen.trim().is_empty() {
             return Err(anyhow!("listen 不能为空"));
@@ -326,9 +412,6 @@ impl Config {
             if host.is_empty() {
                 return Err(anyhow!("监听地址缺少主机名：{}", self.listen));
             }
-        }
-        if !matches!(self.accounts.strategy.as_str(), "manual" | "round_robin" | "priority") {
-            return Err(anyhow!("accounts.strategy 非法：{}", self.accounts.strategy));
         }
         if !matches!(self.models.validate.as_str(), "none" | "catalog") {
             return Err(anyhow!("models.validate 非法：{}", self.models.validate));

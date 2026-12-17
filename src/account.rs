@@ -11,6 +11,10 @@ pub struct Account {
     pub id: String,
     pub name: String,
     pub phone: String,
+    /// 登录密码（明文落盘在 data/accounts.json，接口与日志都不回显）
+    pub password: String,
+    /// 是否在轮转池内（面板可切换；配置 pool_exclude_ids 还可按 id 排除）
+    pub in_pool: bool,
     pub user_id: String,
     pub access_token: String,
     pub refresh_token: String,
@@ -32,6 +36,8 @@ impl Account {
             id: String::new(),
             name: String::new(),
             phone: String::new(),
+            password: String::new(),
+            in_pool: true,
             user_id: String::new(),
             access_token: String::new(),
             refresh_token: String::new(),
@@ -56,6 +62,10 @@ impl Account {
         if !self.phone.is_empty() {
             m.insert("phone".into(), Value::String(self.phone.clone()));
         }
+        if !self.password.is_empty() {
+            m.insert("password".into(), Value::String(self.password.clone()));
+        }
+        m.insert("in_pool".into(), Value::Bool(self.in_pool));
         let mut auth = Map::new();
         auth.insert("access_token".into(), Value::String(self.access_token.clone()));
         if !self.refresh_token.is_empty() {
@@ -92,6 +102,8 @@ impl Account {
         a.id = obj.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         a.name = obj.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
         a.phone = obj.get("phone").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        a.password = obj.get("password").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        a.in_pool = obj.get("in_pool").and_then(|x| x.as_bool()).unwrap_or(true);
         a.user_id = obj.get("user_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         a.refresh_token = obj
             .get("authorization")
@@ -114,10 +126,12 @@ impl Account {
         a.last_error = obj.get("last_error").and_then(|x| x.as_str()).unwrap_or("").to_string();
         a.points = obj.get("points").cloned();
         a.source = obj.get("source").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        const KNOWN: [&str; 13] = [
+        const KNOWN: [&str; 15] = [
             "id",
             "name",
             "phone",
+            "password",
+            "in_pool",
             "user_id",
             "authorization",
             "access_token",
@@ -153,7 +167,11 @@ impl Account {
     ///   2. `{"access_token": "...", ...}`
     ///   3. `{"accounts": [ {...}, {...} ]}`（一次导入多个账号）
     pub fn parse_import(content: &str, source: &str) -> Result<Vec<Account>> {
-        let v: Value = serde_json::from_str(content).map_err(|e| anyhow!("解析 JSON 失败：{}", e))?;
+        let v: Value = match serde_json::from_str(content) {
+            Ok(v) => v,
+            // 整体不是合法 JSON：按「每行一个 JSON」再试一次。
+            Err(e) => return Account::parse_jsonl(content, source).map_err(|_| anyhow!("解析 JSON 失败：{}", e)),
+        };
         if let Some(list) = v.get("accounts").and_then(|a| a.as_array()) {
             let mut out = Vec::new();
             for (i, item) in list.iter().enumerate() {
@@ -170,6 +188,51 @@ impl Account {
         }
         let acc = parse_single(&v, source)?;
         Ok(vec![acc])
+    }
+
+    /// 解析 JSONL：每行一个 JSON 对象（`nickname`、`credential.{phone,password,access_token,refresh_token}`），
+    /// 行号即 id（`n0, n1, …`）。空行跳过。
+    pub fn parse_jsonl(content: &str, source: &str) -> Result<Vec<Account>> {
+        let mut out = Vec::new();
+        for (i, line) in content.lines().enumerate() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let v: Value = serde_json::from_str(line)
+                .map_err(|e| anyhow!("第 {} 行不是合法 JSON：{}", i + 1, e))?;
+            let obj = v.as_object().ok_or_else(|| anyhow!("第 {} 行不是 JSON 对象", i + 1))?;
+            let cred = obj.get("credential").and_then(|c| c.as_object());
+            let field = |k: &str| {
+                cred.and_then(|c| c.get(k))
+                    .or_else(|| obj.get(k))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            };
+            let mut a = Account::new_empty();
+            a.id = format!("n{}", i);
+            a.phone = field("phone");
+            a.password = field("password");
+            a.access_token = field("access_token");
+            a.refresh_token = field("refresh_token");
+            if a.phone.is_empty() || (a.access_token.is_empty() && a.password.is_empty()) {
+                return Err(anyhow!("第 {} 行缺少 phone 或 access_token/password", i + 1));
+            }
+            a.name = obj.get("nickname").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+            if a.name.is_empty() {
+                a.name = a.id.clone();
+            }
+            a.expires_at = jwt::expiry_ms(&a.access_token);
+            a.user_id = jwt::user_id(&a.access_token);
+            a.source = source.to_string();
+            out.push(a);
+        }
+        if out.is_empty() {
+            return Err(anyhow!("JSONL 里没有账号"));
+        }
+        Ok(out)
     }
 }
 
@@ -200,8 +263,18 @@ fn parse_single(v: &Value, source: &str) -> Result<Account> {
         .unwrap_or("")
         .trim()
         .to_string();
-    if a.access_token.is_empty() {
-        return Err(anyhow!("认证配置里没有 access_token（authorization.access_token）"));
+    a.password = obj
+        .get("password")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    a.in_pool = obj.get("in_pool").and_then(|x| x.as_bool()).unwrap_or(true);
+    // 有手机号 + 密码即可导入：token 由首次密码重登获得。
+    if a.access_token.is_empty() && (a.phone.is_empty() || a.password.is_empty()) {
+        return Err(anyhow!(
+            "认证配置里没有 access_token（authorization.access_token），也没有 phone + password"
+        ));
     }
     a.points = obj.get("points").cloned();
     a.name = obj.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
@@ -222,11 +295,13 @@ fn parse_single(v: &Value, source: &str) -> Result<Account> {
     if a.id.is_empty() {
         a.id = derive_id(&a);
     }
-    const KNOWN: [&str; 10] = [
+    const KNOWN: [&str; 12] = [
         "id",
         "name",
         "phone",
         "phone_number",
+        "password",
+        "in_pool",
         "user_id",
         "authorization",
         "access_token",
@@ -254,6 +329,25 @@ fn derive_id(a: &Account) -> String {
     format!("acct-{}", jwt::tail(&a.access_token).to_lowercase())
 }
 
+/// 手机号脱敏：前 3 位 + `****` + 后 4 位（不足 8 位只留 `****`）。日志里一律用它。
+pub fn mask_phone(phone: &str) -> String {
+    let chars: Vec<char> = phone.chars().collect();
+    if chars.len() < 8 {
+        return "****".to_string();
+    }
+    let head: String = chars[..3].iter().collect();
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}****{}", head, tail)
+}
+
+/// 账号 id 的日志形态：由手机号派生的 id（`acct-<手机号>`）把手机号部分脱敏，其余原样。
+pub fn mask_id(id: &str) -> String {
+    match id.strip_prefix("acct-") {
+        Some(rest) if rest.chars().all(|c| c.is_ascii_digit()) => format!("acct-{}", mask_phone(rest)),
+        _ => id.to_string(),
+    }
+}
+
 /// 账号的只读快照（面板展示用，不含完整 token）。
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct AccountView {
@@ -273,6 +367,10 @@ pub struct AccountView {
     pub has_refresh_token: bool,
     pub source: String,
     pub points: Option<Value>,
-    /// 是否为当前手动选中的账号
-    pub active: bool,
+    /// 是否在池内（enabled && in_pool && 不在 pool_exclude_ids 里）
+    pub in_pool_effective: bool,
+    /// 是否存有密码（不回显密码本身）
+    pub has_password: bool,
+    /// 当前绑定到该账号的有效会话数
+    pub sessions: usize,
 }

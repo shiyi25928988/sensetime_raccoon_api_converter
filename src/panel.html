@@ -67,8 +67,7 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 <body>
 <header>
   <h1>小浣熊反代 · 管理面板</h1>
-  <span class="badge" id="badgeSel">当前账号：-</span>
-  <span class="badge" id="badgeStrategy">策略：-</span>
+  <span class="badge" id="badgeSessions">会话分配：按 X-Session-Id 粘性</span>
   <span class="badge" id="badgeModels">模型：-</span>
   <span style="flex:1"></span>
   <button id="btnRefresh">刷新</button>
@@ -94,12 +93,12 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
         </div>
         <div class="grow">
           <label>或直接粘贴 JSON 内容</label>
-          <input type="text" id="pasteInput" placeholder='{"phone":"...","authorization":{"access_token":"..."}}'>
+          <input type="text" id="pasteInput" placeholder='{"phone":"...","password":"...","authorization":{"access_token":"..."}}'>
         </div>
         <button class="primary" id="btnImport">导入</button>
         <button id="btnScan">扫描目录</button>
       </div>
-      <p class="hint">导入后账号写入账号池；用「切换」按钮手动指定当前使用的账号。</p>
+      <p class="hint">导入后账号写入账号池。有手机号 + 密码即可导入（token 失效时自动密码重登）；也支持每行一个 JSON 的账号列表（credential.{phone,password,...}）。请求带 <code>X-Session-Id</code>（或 OpenAI 请求体的 <code>user</code>）时同一会话恒用同一账号。</p>
       <div class="msg" id="importMsg"></div>
     </div>
 
@@ -113,10 +112,10 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
       <div class="scroll">
         <table>
           <thead><tr>
-            <th>账号</th><th>手机号</th><th>状态</th><th>Token</th><th>有效期</th>
+            <th>账号</th><th>手机号</th><th>状态</th><th>池内</th><th>密码</th><th>会话数</th><th>Token</th><th>有效期</th>
             <th>积分</th><th>来源</th><th>最近错误</th><th>操作</th>
           </tr></thead>
-          <tbody id="accBody"><tr><td colspan="9" style="color:var(--muted)">加载中…</td></tr></tbody>
+          <tbody id="accBody"><tr><td colspan="12" style="color:var(--muted)">加载中…</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -128,6 +127,11 @@ pre{background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:
 
     <div class="card">
       <h2>每日签到</h2>
+      <div class="row" style="margin-bottom:4px">
+        <button id="btnCheckin">立即签到</button>
+        <span class="hint">由 scripts/claim_daily.py（Python + Playwright + Chrome）领取；正在运行时再点会返回 409</span>
+      </div>
+      <div class="msg" id="checkinMsg"></div>
       <div class="scroll"><table><thead><tr><th>账号</th><th>今日</th><th>积分</th><th>最近消息</th><th>最近错误</th></tr></thead><tbody id="checkinBody"></tbody></table></div>
     </div>
 
@@ -345,8 +349,6 @@ async function load(){
       api('/admin/api/models'), api('/admin/api/checkin'), api('/admin/api/requests?limit=50')
     ]);
     document.getElementById('errBanner').style.display='none';
-    document.getElementById('badgeSel').textContent = '当前账号：' + (st.selected || '（自动）');
-    document.getElementById('badgeStrategy').textContent = '策略：' + st.strategy;
     document.getElementById('badgeModels').textContent = '模型：' + st.models.count + '（' + st.models.source + '）';
     document.getElementById('statBar').innerHTML =
       '<div class="stat">版本<b>'+esc(st.version)+'</b></div>' +
@@ -357,12 +359,11 @@ async function load(){
       '<div class="stat">签到<b>'+(st.checkin.enabled? ('每日 '+st.checkin.time) : '未启用')+'</b></div>';
 
     const tb = document.getElementById('accBody');
-    if (!accs.length) { tb.innerHTML = '<tr><td colspan="9" style="color:var(--muted)">暂无账号，请先导入认证 JSON</td></tr>'; }
+    if (!accs.length) { tb.innerHTML = '<tr><td colspan="12" style="color:var(--muted)">暂无账号，请先导入认证 JSON</td></tr>'; }
     else tb.innerHTML = accs.map(a => {
       const state = !a.enabled ? '<span class="badge">已禁用</span>'
         : (a.cooldown_until > Date.now() ? '<span class="badge warn">冷却中</span>'
         : (a.expired ? '<span class="badge err">已过期</span>' : '<span class="badge ok">可用</span>'));
-      const act = a.active ? '<span class="badge acc">当前</span> ' : '';
       const pt = a.points || {};
       const ptVal = (pt.available_points!=null) ? esc(pt.available_points) : '-';
       const ptWhen = pt.checked_at
@@ -370,16 +371,19 @@ async function load(){
         : '';
       const ptTip = ['daily','monthly','reward','topup'].filter(k=>pt[k]!=null).map(k=>k+' '+pt[k]).join(' · ');
       return '<tr>' +
-        '<td>'+act+esc(a.name)+'<div style="color:var(--muted);font-size:11px">'+esc(a.id)+'</div></td>' +
+        '<td>'+esc(a.name)+'<div style="color:var(--muted);font-size:11px">'+esc(a.id)+'</div></td>' +
         '<td>'+esc(a.phone||'-')+'</td>' +
         '<td>'+state+'</td>' +
+        '<td>'+(a.in_pool_effective?'<span class="badge ok">池内</span>':'<span class="badge">池外</span>')+'</td>' +
+        '<td>'+(a.has_password?'<span class="badge ok">有</span>':'<span class="badge err">无</span>')+'</td>' +
+        '<td>'+num(a.sessions)+'</td>' +
         '<td><code>'+esc(a.token_tail||'-')+'</code>'+(a.has_refresh_token?' <span class="badge">R</span>':'')+'</td>' +
         '<td>'+(a.expires_at? esc(a.expires_in_seconds)+'s' : '-')+'</td>' +
         '<td'+(ptTip ? (' title="'+esc(ptTip)+'"') : '')+'>'+ptVal+ptWhen+'</td>' +
         '<td>'+esc(a.source||'-')+'</td>' +
         '<td style="color:var(--err);max-width:220px">'+esc(a.last_error||'')+'</td>' +
         '<td style="white-space:nowrap">' +
-          '<button data-act="'+(a.active?'unsel':'sel')+'" data-id="'+esc(a.id)+'">'+(a.active?'取消切换':'切换')+'</button> ' +
+          '<button data-act="pool" data-id="'+esc(a.id)+'">'+(a.in_pool_effective?'移出池':'加入池')+'</button> ' +
           '<button data-act="test" data-id="'+esc(a.id)+'">测试</button> ' +
           '<button data-act="toggle" data-id="'+esc(a.id)+'">'+(a.enabled?'禁用':'启用')+'</button> ' +
           '<button class="danger" data-act="del" data-id="'+esc(a.id)+'">删除</button>' +
@@ -516,8 +520,7 @@ document.getElementById('accBody').addEventListener('click', async ev => {
   const id = btn.dataset.id, act = btn.dataset.act;
   const msg = document.getElementById('importMsg');
   try {
-    if (act === 'sel') { await api('/admin/api/accounts/select', {method:'POST', body: JSON.stringify({id})}); msg.className='msg ok'; msg.textContent='已切换到 '+id; }
-    else if (act === 'unsel') { await api('/admin/api/accounts/select', {method:'POST', body: JSON.stringify({id:null})}); msg.className='msg ok'; msg.textContent='已取消手动切换'; }
+    if (act === 'pool') { const cur = (await api('/admin/api/accounts')).find(a=>a.id===id); const next = cur.in_pool_effective ? false : true; await api('/admin/api/accounts/'+encodeURIComponent(id), {method:'PATCH', body: JSON.stringify({in_pool: next})}); msg.className='msg ok'; msg.textContent = next ? ('已把 '+id+' 加入轮转池') : ('已把 '+id+' 移出轮转池'); }
     else if (act === 'test') { const r = await api('/admin/api/accounts/'+encodeURIComponent(id)+'/test', {method:'POST'}); msg.className = r.ok?'msg ok':'msg err'; msg.textContent = r.ok ? ('验证通过：上游 '+r.status+'，模型 '+r.models+' 个') : ('验证失败：'+r.error); }
     else if (act === 'toggle') { const cur = (await api('/admin/api/accounts')).find(a=>a.id===id); await api('/admin/api/accounts/'+encodeURIComponent(id), {method:'PATCH', body: JSON.stringify({enabled: !cur.enabled})}); msg.className='msg ok'; msg.textContent='已更新 '+id; }
     else if (act === 'del') { if(!confirm('确定删除账号 '+id+' 吗？')) return; await api('/admin/api/accounts/'+encodeURIComponent(id), {method:'DELETE'}); msg.className='msg ok'; msg.textContent='已删除 '+id; }
@@ -574,6 +577,19 @@ document.getElementById('btnPoints').addEventListener('click', async () => {
   load();
 });
 
+document.getElementById('btnCheckin').addEventListener('click', async () => {
+  const msg = document.getElementById('checkinMsg');
+  msg.className = 'msg';
+  msg.textContent = '签到任务已触发，正在运行（浏览器会弹出，请勿关闭）…';
+  try {
+    const r = await api('/admin/api/checkin/run', {method:'POST'});
+    msg.className = 'msg ok'; msg.textContent = r.message || '已触发';
+  } catch(e){
+    msg.className = (e.message.indexOf('运行中')>=0) ? 'msg ok' : 'msg err';
+    msg.textContent = '触发失败：'+e.message;
+  }
+  load();
+});
 document.getElementById('btnBills').addEventListener('click', async () => {
   const msg = document.getElementById('billsMsg');
   const btn = document.getElementById('btnBills');

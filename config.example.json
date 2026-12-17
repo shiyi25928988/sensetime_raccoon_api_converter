@@ -10,7 +10,8 @@
     "connect_timeout_seconds": 30,
     "response_header_timeout_seconds": 120,
     "request_timeout_seconds": 0,
-    "refresh_timeout_seconds": 30,
+    "refresh_timeout_seconds": 30,   // 【已废弃】不再生效（token 改为密码重登）
+    "login_timeout_seconds": 20,     // 密码重登超时（秒）
     "catalog_timeout_seconds": 10,
     "balance_timeout_seconds": 20,
     "bills_timeout_seconds": 25,
@@ -21,12 +22,19 @@
   "accounts": {
     "file": "./data/accounts.json",    // 账号池状态文件（token、运行期状态）
     "dir": "./data/accounts",          // 认证 JSON 配置目录（启动时扫描 *.json）
-    "active_file": "./data/active.json", // 手动选中的账号
-    "strategy": "manual",              // manual | round_robin | priority
-    "refresh_margin_seconds": 300,
+    "active_file": "./data/active.json", // 【已废弃】不再有手动切换
+    "strategy": "manual",              // 【已废弃】改为会话粘性分配
+    "refresh_margin_seconds": 300,     // 【已废弃】见 relogin_margin_seconds
+    "refresh_on_401": true,            // 【已废弃】401 一律重登并重试
+    "sessions_file": "./data/sessions.json", // 会话 → 账号映射
+    "session_ttl_seconds": 604800,     // 会话映射有效期（7 天）
+    "pool_exclude_ids": ["n0", "n1"],  // 不进轮转池的账号 id
+    "relogin_margin_seconds": 3600,    // token 剩余不足 1 小时：使用前密码重登
+    "nightly_relogin_margin_seconds": 604800, // 维护任务：token 剩余不足 7 天则重登
+    "maintenance_seconds": 21600,      // 维护任务间隔（6 小时）
+    "login_backoff_seconds": 1800,     // 密码登录被拒后的退避（30 分钟）
     "cooldown_seconds": 600,
     "max_attempts": 3,
-    "refresh_on_401": true,
     "verify_on_import": true,          // 导入后打一次上游目录验证 token
     "points_refresh_seconds": 300      // 积分自动刷新间隔（秒，0 = 不自动刷新）
   },
@@ -56,13 +64,19 @@
     "enabled": true,
     "time": "00:01",
     "on_start": true,
-    "verify_bills": true,
+    "verify_bills": true,             // 【已废弃】签到由 Python 脚本完成
     "bills_limit": 20,
     "retry_interval_minutes": 30,
     "max_attempts_per_day": 5,
     "history_file": "./data/checkin.json",
     "history_days": 30,
-    "spacing_ms": 0
+    "spacing_ms": 0,                  // 【已废弃】账号由脚本一次批量处理
+    "python": "python",               // 运行签到脚本的解释器
+    "script": "./scripts/claim_daily.py", // 签到脚本（需 pip install playwright + Chrome）
+    "chrome_path": "",                // Chrome 路径；空 = 自动探测（或环境变量 XHX_CHROME_PATH）
+    "user_agent": "",                 // 签到浏览器 UA；空 = 按平台取桌面 Chrome
+    "timeout_seconds": 2400,          // 签到脚本整体超时（秒）
+    "workdir": ""                     // 签到脚本工作目录；空 = 服务当前目录
   },
   "shutdown_timeout_seconds": 10
 }

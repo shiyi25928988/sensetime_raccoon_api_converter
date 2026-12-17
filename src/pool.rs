@@ -1,6 +1,7 @@
-use crate::account::{Account, AccountView};
+use crate::account::{mask_id, mask_phone, Account, AccountView};
 use crate::logx;
-use crate::upstream::Upstream;
+use crate::sessions::{hash_for_log, Sessions};
+use crate::upstream::{LoginError, Upstream};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -13,19 +14,21 @@ fn now_rfc3339() -> String {
     chrono::Local::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
-/// 账号池：支持导入多份认证 JSON、手动切换选中账号、token 自动刷新、冷却与轮转。
+/// 账号池：支持导入多份认证 JSON / JSONL、会话粘性分配、token 密码重登、冷却与轮询。
 pub struct Pool {
     inner: RwLock<Inner>,
-    /// 每账号一把刷新锁：并发刷新收敛成一次真实请求（单飞）。
+    /// 每账号一把重登锁：并发重登收敛成一次真实请求（单飞）。
     refresh_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// 密码登录被拒后的退避截止时间（进程内状态）
+    login_backoff: Mutex<HashMap<String, i64>>,
     file: PathBuf,
-    active_file: PathBuf,
     dir: PathBuf,
-    strategy: String,
-    refresh_margin_ms: i64,
+    sessions: Arc<Sessions>,
+    pool_exclude_ids: Vec<String>,
+    relogin_margin_ms: i64,
+    login_backoff_ms: i64,
     cooldown_ms: i64,
     max_attempts: usize,
-    refresh_on_401: bool,
     /// 首次使用某账号前先向上游只读校验一次 token
     verify_token: bool,
     /// 已校验过的账号（进程内缓存）
@@ -35,8 +38,7 @@ pub struct Pool {
 
 struct Inner {
     accounts: Vec<Account>,
-    /// 手动切换选中的账号 id
-    selected: Option<String>,
+    /// 无 session id 请求的轮询游标
     rr: u64,
 }
 
@@ -44,27 +46,28 @@ impl Pool {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         file: PathBuf,
-        active_file: PathBuf,
         dir: PathBuf,
-        strategy: String,
-        refresh_margin_seconds: u64,
+        sessions: Arc<Sessions>,
+        pool_exclude_ids: Vec<String>,
+        relogin_margin_seconds: u64,
+        login_backoff_seconds: u64,
         cooldown_seconds: u64,
         max_attempts: u64,
-        refresh_on_401: bool,
         verify_token: bool,
         upstream: Arc<Upstream>,
     ) -> Arc<Pool> {
         let pool = Arc::new(Pool {
-            inner: RwLock::new(Inner { accounts: Vec::new(), selected: None, rr: 0 }),
+            inner: RwLock::new(Inner { accounts: Vec::new(), rr: 0 }),
             refresh_locks: Mutex::new(HashMap::new()),
+            login_backoff: Mutex::new(HashMap::new()),
             file,
-            active_file,
             dir,
-            strategy,
-            refresh_margin_ms: (refresh_margin_seconds as i64) * 1000,
+            sessions,
+            pool_exclude_ids,
+            relogin_margin_ms: (relogin_margin_seconds as i64) * 1000,
+            login_backoff_ms: (login_backoff_seconds as i64) * 1000,
             cooldown_ms: (cooldown_seconds as i64) * 1000,
             max_attempts: if max_attempts == 0 { 3 } else { max_attempts as usize },
-            refresh_on_401,
             verify_token,
             verified_ids: Mutex::new(HashSet::new()),
             upstream,
@@ -77,12 +80,26 @@ impl Pool {
         self.max_attempts
     }
 
-    pub fn refresh_on_401(&self) -> bool {
-        self.refresh_on_401
+    pub fn sessions(&self) -> &Sessions {
+        &self.sessions
     }
 
-    pub fn strategy(&self) -> &str {
-        &self.strategy
+    /// 签到脚本用的账号清单（含 token 与手机号：只经 stdin 传给子进程，不得落日志）。
+    pub async fn checkin_jobs(&self, ids: &[String]) -> Vec<Value> {
+        let inner = self.inner.read().await;
+        inner
+            .accounts
+            .iter()
+            .filter(|a| ids.iter().any(|id| id == &a.id))
+            .map(|a| {
+                json!({
+                    "id": a.id,
+                    "phone": a.phone,
+                    "access_token": a.access_token,
+                    "refresh_token": a.refresh_token,
+                })
+            })
+            .collect()
     }
 
     pub fn now_ms() -> i64 {
@@ -111,14 +128,7 @@ impl Pool {
                 accounts.push(Account::from_json(item));
             }
         }
-        // 手动选中的账号单独存放在 active_file。
-        let selected = std::fs::read_to_string(&self.active_file)
-            .ok()
-            .and_then(|d| serde_json::from_str::<Value>(&d).ok())
-            .and_then(|v| v.get("selected").and_then(|s| s.as_str()).map(|s| s.to_string()));
-        let mut inner = self.inner.write().await;
-        inner.accounts = accounts;
-        inner.selected = selected.filter(|s| inner.accounts.iter().any(|a| &a.id == s));
+        self.inner.write().await.accounts = accounts;
     }
 
     /// 原子回写 pool 文件（临时文件 + rename，保留未知字段）。
@@ -145,27 +155,6 @@ impl Pool {
         if std::fs::rename(&tmp, &self.file).is_err() {
             let _ = std::fs::remove_file(&self.file);
             std::fs::rename(&tmp, &self.file)?;
-        }
-        self.persist_selection().await
-    }
-
-    /// 单独保存「手动选中的账号」。
-    async fn persist_selection(&self) -> Result<()> {
-        let selected = self.inner.read().await.selected.clone();
-        let payload = match selected {
-            Some(s) => json!({ "selected": s }),
-            None => json!({ "selected": Value::Null }),
-        };
-        if let Some(parent) = self.active_file.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
-        }
-        let tmp = self.active_file.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(&payload)?.as_bytes())?;
-        if std::fs::rename(&tmp, &self.active_file).is_err() {
-            let _ = std::fs::remove_file(&self.active_file);
-            std::fs::rename(&tmp, &self.active_file)?;
         }
         Ok(())
     }
@@ -326,10 +315,12 @@ impl Pool {
     }
 
     /// 合并一个账号：同 id 则更新凭证，否则新增。
-    async fn merge_account(&self, acc: Account) {
+    async fn merge_account(&self, mut acc: Account) {
         let mut inner = self.inner.write().await;
         if let Some(existing) = inner.accounts.iter_mut().find(|a| a.id == acc.id) {
-            existing.access_token = acc.access_token;
+            if !acc.access_token.is_empty() {
+                existing.access_token = acc.access_token.clone();
+            }
             if !acc.refresh_token.is_empty() {
                 existing.refresh_token = acc.refresh_token;
             }
@@ -339,7 +330,15 @@ impl Pool {
             if !acc.user_id.is_empty() {
                 existing.user_id = acc.user_id.clone();
             }
-            existing.expires_at = acc.expires_at;
+            if !acc.password.is_empty() {
+                existing.password = acc.password.clone();
+            }
+            if !acc.access_token.is_empty() {
+                existing.expires_at = acc.expires_at;
+            } else {
+                // 只有手机号 + 密码：token 由首次重登获得
+                existing.expires_at = 0;
+            }
             existing.points = acc.points.clone();
             existing.source = acc.source.clone();
             existing.last_error = String::new();
@@ -349,7 +348,6 @@ impl Pool {
             return;
         }
         let priority = inner.accounts.len() as i64 * 10 + 100;
-        let mut acc = acc;
         acc.priority = priority;
         inner.accounts.push(acc);
     }
@@ -378,41 +376,28 @@ impl Pool {
         Ok((added, updated))
     }
 
-    /// 手动切换：选中某个账号（strategy=manual 时只用它）。
-    pub async fn select(&self, id: &str) -> Result<()> {
-        {
-            let mut inner = self.inner.write().await;
-            if !inner.accounts.iter().any(|a| a.id == id) {
-                return Err(anyhow!("账号 {} 不存在", id));
-            }
-            inner.selected = Some(id.to_string());
-        }
-        self.persist_selection().await?;
-        logx::info(&format!("[pool] 已手动切换到账号 {}", id));
-        Ok(())
+    /// 账号是否在轮转池内：启用 + 池内标记 + 不在 pool_exclude_ids 里。
+    pub fn in_pool(&self, a: &Account) -> bool {
+        a.enabled && a.in_pool && !self.pool_exclude_ids.iter().any(|x| x == &a.id)
     }
 
-    /// 取消选中（回到自动轮转）。
-    pub async fn clear_selection(&self) -> Result<()> {
-        {
-            let mut inner = self.inner.write().await;
-            inner.selected = None;
-        }
-        self.persist_selection().await?;
-        logx::info("[pool] 已取消手动切换，回到自动选号");
-        Ok(())
+    /// 池内可派发：在池内、未冷却、不在重登退避期；
+    /// token 为空但有手机号 + 密码的也算（token() 会去重登）。
+    fn usable(&self, a: &Account, now: i64, backoff: &HashMap<String, i64>) -> bool {
+        self.in_pool(a)
+            && a.cooldown_until <= now
+            && backoff.get(&a.id).copied().unwrap_or(0) <= now
+            && (!a.access_token.is_empty() || Self::can_login(a))
     }
 
-    pub async fn selected(&self) -> Option<String> {
-        self.inner.read().await.selected.clone()
+    fn can_login(a: &Account) -> bool {
+        !a.phone.is_empty() && !a.password.is_empty()
     }
 
     /// 可用账号快照。
     pub async fn views(&self) -> Vec<AccountView> {
-        let (accounts, sel) = {
-            let inner = self.inner.read().await;
-            (inner.accounts.clone(), inner.selected.clone())
-        };
+        let accounts = self.inner.read().await.accounts.clone();
+        let counts = self.sessions.load_counts();
         let now = Self::now_ms();
         accounts
             .iter()
@@ -440,7 +425,9 @@ impl Pool {
                     has_refresh_token: !a.refresh_token.is_empty(),
                     source: a.source.clone(),
                     points: a.points.clone(),
-                    active: sel.as_deref() == Some(a.id.as_str()),
+                    in_pool_effective: self.in_pool(a),
+                    has_password: !a.password.is_empty(),
+                    sessions: counts.get(&a.id).copied().unwrap_or(0),
                 }
             })
             .collect()
@@ -463,74 +450,82 @@ impl Pool {
                 cooldown += 1;
                 continue;
             }
-            if !a.access_token.is_empty() {
+            if !a.access_token.is_empty() || Self::can_login(a) {
                 available += 1;
             }
         }
         (total, enabled, available, cooldown)
     }
 
-    /// 选一个可用账号。
+    /// 选一个账号（hub 语义）。
     ///
-    /// strategy=manual：优先使用手动选中的账号；选中账号不可用（禁用/冷却/无 token）时
-    /// 回退到其它可用账号（保证服务不中断）。
-    pub async fn pick(&self, exclude: &HashMap<String, bool>) -> Option<Account> {
-        let mut inner = self.inner.write().await;
+    /// - `session_id` 为空：池内可用账号纯轮询，不建映射、不计数。
+    /// - 有 session id：在同一把锁内「查映射 → 命中且可用（且不在 exclude 里）则返回 →
+    ///   否则按池顺序取绑定最少的可用账号 → 写入映射」。
+    pub async fn pick_for_session(
+        &self,
+        session_id: Option<&str>,
+        exclude: &HashMap<String, bool>,
+    ) -> Option<Account> {
         let now = Self::now_ms();
-        let eligible = |a: &Account| -> bool {
-            a.enabled
-                && !a.access_token.is_empty()
-                && a.cooldown_until <= now
-                && !exclude.get(&a.id).copied().unwrap_or(false)
-        };
-        if self.strategy == "manual" {
-            if let Some(sid) = inner.selected.clone() {
-                if let Some(a) = inner.accounts.iter().find(|a| a.id == sid) {
-                    if eligible(a) {
-                        return Some(a.clone());
-                    }
-                }
+        let backoff = self.login_backoff.lock().await;
+        let Some(sid) = session_id else {
+            let mut inner = self.inner.write().await;
+            let available: Vec<usize> = inner
+                .accounts
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| self.usable(a, now, &backoff) && !exclude.contains_key(&a.id))
+                .map(|(i, _)| i)
+                .collect();
+            if available.is_empty() {
+                return None;
             }
-        }
-        let available: Vec<usize> = inner
-            .accounts
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| eligible(a))
-            .map(|(i, _)| i)
-            .collect();
-        if available.is_empty() {
-            return None;
-        }
-        let chosen_idx = if self.strategy == "priority" {
-            let mut best = available[0];
-            for &i in &available[1..] {
-                if inner.accounts[i].priority < inner.accounts[best].priority {
-                    best = i;
-                }
-            }
-            best
-        } else {
             let idx = (inner.rr % available.len() as u64) as usize;
             inner.rr = inner.rr.wrapping_add(1);
-            available[idx]
+            return Some(inner.accounts[available[idx]].clone());
         };
-        Some(inner.accounts[chosen_idx].clone())
+
+        let _pick = self.sessions.pick_lock().lock().await;
+        let (accounts, bound) = {
+            let inner = self.inner.read().await;
+            (inner.accounts.clone(), self.sessions.get(sid))
+        };
+        // 映射有效但账号不可用（被禁用 / 移出池 / 冷却 / 退避 / 本次已试过）：解绑后重新分配。
+        let hit = bound.as_ref().and_then(|id| accounts.iter().find(|a| &a.id == id));
+        if let Some(a) = hit {
+            if self.usable(a, now, &backoff) && !exclude.contains_key(&a.id) {
+                return Some(a.clone());
+            }
+            logx::debug(&format!(
+                "[pool] 会话 {} 原绑定账号 {} 不可用，重新分配",
+                hash_for_log(sid),
+                mask_id(&a.id)
+            ));
+        }
+        let counts = self.sessions.load_counts();
+        let chosen = accounts
+            .iter()
+            .filter(|a| self.usable(a, now, &backoff) && !exclude.contains_key(&a.id))
+            .map(|a| (a, counts.get(&a.id).copied().unwrap_or(0)))
+            // 绑定数最少者优先；并列取池顺序靠前的（min_by_key 稳定）
+            .min_by_key(|(_, n)| *n)
+            .map(|(a, _)| a.clone());
+        if let Some(a) = &chosen {
+            self.sessions.bind(sid, &a.id);
+            logx::info(&format!(
+                "[pool] 会话 {} 绑定账号 {}",
+                hash_for_log(sid),
+                mask_id(&a.id)
+            ));
+        }
+        chosen
     }
 
-    /// 当前实际会用到的账号的 token（只读操作用，比如拉模型目录）。
-    ///
-    /// 手动切换策略下要优先用被选中的账号：账号池里排在前面那个可能已经失效，
-    /// 用它的 token 拉目录会 401，模型目录就一直是空的。
+    /// 当前实际会用到的账号的 token（只读操作用，比如拉模型目录）：
+    /// 取第一个启用且带 token 的账号。
     pub async fn active_token(&self) -> String {
         let inner = self.inner.read().await;
-        if let Some(sel) = inner.selected.as_ref() {
-            if let Some(a) = inner.accounts.iter().find(|a| &a.id == sel) {
-                if a.enabled && !a.access_token.is_empty() {
-                    return a.access_token.clone();
-                }
-            }
-        }
         inner
             .accounts
             .iter()
@@ -550,40 +545,43 @@ impl Pool {
             .unwrap_or_default()
     }
 
-    fn expiring(&self, expires_at: i64, now: i64) -> bool {
-        if expires_at <= 0 {
-            return false;
-        }
-        now + self.refresh_margin_ms >= expires_at
+    /// token 是否需要重登：为空 / 解析不出 exp / 剩余不足 relogin_margin。
+    fn needs_relogin(&self, access_token: &str, expires_at: i64, now: i64) -> bool {
+        access_token.is_empty() || expires_at <= 0 || now + self.relogin_margin_ms >= expires_at
     }
 
-    /// 取账号可用 access_token；临期或 force 时先刷新。
+    /// 取账号可用 access_token；为空、临期或 force 时先用手机号 + 密码重登。
     pub async fn token(&self, id: &str, force: bool) -> Result<String> {
-        let (token, refresh_token, expires_at) = {
+        let (token, expires_at, can_login) = {
             let inner = self.inner.read().await;
             let a = inner
                 .accounts
                 .iter()
                 .find(|a| a.id == id)
                 .ok_or_else(|| anyhow!("账号 {} 不存在", id))?;
-            (a.access_token.clone(), a.refresh_token.clone(), a.expires_at)
+            (a.access_token.clone(), a.expires_at, Self::can_login(a))
         };
-        let mut need = force || self.expiring(expires_at, Self::now_ms());
+        let mut need = force || self.needs_relogin(&token, expires_at, Self::now_ms());
         // verify_token：进程内每个账号首次使用前向上游只读校验一次；
-        // 校验不过就当作 token 已失效，走刷新流程。
+        // 校验不过就当作 token 已失效，走重登流程。
         if !need && self.verify_token && !token.is_empty() && !self.is_verified(id).await {
             match self.upstream.catalog_probe(&token).await {
                 Ok(_) => self.mark_verified(id).await,
                 Err(e) => {
-                    logx::warn(&format!("[pool] 账号 {} 的 token 校验失败：{}", id, e));
+                    logx::warn(&format!("[pool] 账号 {} 的 token 校验失败：{}", mask_id(id), e));
                     need = true;
                 }
             }
         }
-        if !need || refresh_token.is_empty() {
+        if !need {
             return Ok(token);
         }
-        // 单飞：拿到该账号的刷新锁后重新判断，可能已被别人刷新过。
+        if !can_login {
+            let msg = format!("账号 {} 的 token 不可用，且没有手机号 + 密码无法重登", mask_id(id));
+            self.mark_error(id, &msg).await;
+            return Err(anyhow!("{}", msg));
+        }
+        // 单飞：拿到该账号的重登锁后重新判断，可能已被别人重登过。
         let lock = {
             let mut locks = self.refresh_locks.lock().await;
             locks
@@ -592,45 +590,110 @@ impl Pool {
                 .clone()
         };
         let _guard = lock.lock().await;
-        let (token, refresh_token, expires_at) = {
+        let (token, expires_at, phone, password) = {
             let inner = self.inner.read().await;
             let a = inner
                 .accounts
                 .iter()
                 .find(|a| a.id == id)
                 .ok_or_else(|| anyhow!("账号 {} 不存在", id))?;
-            (a.access_token.clone(), a.refresh_token.clone(), a.expires_at)
+            (
+                a.access_token.clone(),
+                a.expires_at,
+                a.phone.clone(),
+                a.password.clone(),
+            )
         };
-        if !force && !self.expiring(expires_at, Self::now_ms()) {
+        if !force && !self.needs_relogin(&token, expires_at, Self::now_ms()) {
             self.mark_verified(id).await;
             return Ok(token);
         }
-        let refreshed = self.upstream.refresh(&refresh_token).await;
-        let (access, new_refresh) = match refreshed {
-            Ok(v) => v,
-            Err(e) => {
-                let msg = e.to_string();
-                self.mark_error(id, &msg).await;
-                return Err(anyhow!("{}", msg));
-            }
+        // 被拒后的退避期内不再尝试（force 可越过，比如 401 后的重试）。
+        if !force && self.login_backoff.lock().await.get(id).copied().unwrap_or(0) > Self::now_ms() {
+            let msg = format!("账号 {} 处于重登退避期", mask_id(id));
+            return Err(anyhow!("{}", msg));
+        }
+        let access = match self.relogin(id, &phone, &password).await {
+            Ok(t) => t,
+            Err(e) => return Err(anyhow!("{}", e)),
         };
-        {
-            let mut inner = self.inner.write().await;
-            if let Some(a) = inner.accounts.iter_mut().find(|a| a.id == id) {
-                a.access_token = access.clone();
-                if !new_refresh.is_empty() {
-                    a.refresh_token = new_refresh;
-                }
-                a.expires_at = crate::jwt::expiry_ms(&access);
-                a.last_refresh_at = Self::now_ms();
-                a.last_error = String::new();
-            }
-        }
-        if let Err(e) = self.persist().await {
-            logx::warn(&format!("[pool] 警告：回写账号文件失败：{}", e));
-        }
         self.mark_verified(id).await;
         Ok(access)
+    }
+
+    /// 用手机号 + 密码重登并回写账号。被拒 → 记 last_error 并退避；暂时性错误不改状态。
+    async fn relogin(&self, id: &str, phone: &str, password: &str) -> Result<String, String> {
+        logx::info(&format!("[pool] 账号 {}（{}）密码重登", mask_id(id), mask_phone(phone)));
+        match self.upstream.login_with_password(phone, password).await {
+            Ok((access, refresh)) => {
+                {
+                    let mut inner = self.inner.write().await;
+                    if let Some(a) = inner.accounts.iter_mut().find(|a| a.id == id) {
+                        a.access_token = access.clone();
+                        if !refresh.is_empty() {
+                            a.refresh_token = refresh;
+                        }
+                        a.expires_at = crate::jwt::expiry_ms(&access);
+                        a.last_refresh_at = Self::now_ms();
+                        a.last_error = String::new();
+                    }
+                }
+                self.login_backoff.lock().await.remove(id);
+                if let Err(e) = self.persist().await {
+                    logx::warn(&format!("[pool] 警告：回写账号文件失败：{}", e));
+                }
+                logx::info(&format!("[pool] 账号 {}（{}）重登成功", mask_id(id), mask_phone(phone)));
+                Ok(access)
+            }
+            Err(LoginError::Rejected(msg)) => {
+                let full = format!("密码重登被拒：{}", msg);
+                self.mark_error(id, &full).await;
+                let until = Self::now_ms() + self.login_backoff_ms;
+                self.login_backoff.lock().await.insert(id.to_string(), until);
+                logx::warn(&format!(
+                    "[pool] 账号 {}（{}）{}，{} 秒内不再重登",
+                    mask_id(id),
+                    mask_phone(phone),
+                    full,
+                    self.login_backoff_ms / 1000
+                ));
+                Err(full)
+            }
+            Err(LoginError::Transient(msg)) => {
+                // 暂时性故障：不改账号状态，下次再用时重试。
+                logx::warn(&format!(
+                    "[pool] 账号 {}（{}）重登暂时失败：{}",
+                    mask_id(id),
+                    mask_phone(phone),
+                    msg
+                ));
+                Err(format!("密码重登暂时失败：{}", msg))
+            }
+        }
+    }
+
+    /// 维护任务：对所有账号（含池外）token 剩余 ≤ margin 的执行密码重登（遵守退避）。
+    /// 返回重登成功的账号数。
+    pub async fn relogin_expiring(self: &Arc<Self>, margin_ms: i64) -> usize {
+        let ids: Vec<String> = {
+            let inner = self.inner.read().await;
+            let now = Self::now_ms();
+            inner
+                .accounts
+                .iter()
+                .filter(|a| {
+                    Self::can_login(a) && (a.access_token.is_empty() || a.expires_at <= now + margin_ms)
+                })
+                .map(|a| a.id.clone())
+                .collect()
+        };
+        let mut ok = 0;
+        for id in ids {
+            if self.token(&id, false).await.is_ok() {
+                ok += 1;
+            }
+        }
+        ok
     }
 
     /// 该账号是否已在本次运行中校验过。
@@ -707,6 +770,11 @@ impl Pool {
                             a.refresh_token = s.trim().to_string();
                         }
                     }
+                    "in_pool" => {
+                        if let Some(b) = v.as_bool() {
+                            a.in_pool = b;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -722,9 +790,6 @@ impl Pool {
             inner.accounts.retain(|a| a.id != id);
             if inner.accounts.len() == before {
                 return Err(anyhow!("账号 {} 不存在", id));
-            }
-            if inner.selected.as_deref() == Some(id) {
-                inner.selected = None;
             }
         }
         self.persist().await

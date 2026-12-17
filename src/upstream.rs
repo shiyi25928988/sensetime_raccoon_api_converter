@@ -40,6 +40,24 @@ pub struct Bill {
     pub created_at: String,
 }
 
+/// 密码重登失败的两类原因。
+#[derive(Debug)]
+pub enum LoginError {
+    /// 凭据被拒（密码错、账号被封、401/403）：应记 last_error 并退避。
+    Rejected(String),
+    /// 暂时性故障（超时、网络、5xx、解析失败）：不改账号状态。
+    Transient(String),
+}
+
+impl std::fmt::Display for LoginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoginError::Rejected(m) => write!(f, "{}", m),
+            LoginError::Transient(m) => write!(f, "{}", m),
+        }
+    }
+}
+
 /// 上游客户端（商汤小浣熊）。
 #[derive(Clone)]
 pub struct Upstream {
@@ -52,7 +70,7 @@ pub struct Upstream {
     /// 非流式请求的整体超时（0 = 不限制）；流式只受响应头超时约束
     pub request_timeout: Duration,
     pub header_timeout: Duration,
-    pub refresh_timeout: Duration,
+    pub login_timeout: Duration,
     pub catalog_timeout: Duration,
     pub balance_timeout: Duration,
     pub bills_timeout: Duration,
@@ -191,37 +209,73 @@ impl Upstream {
         Ok((status.as_u16(), models.len()))
     }
 
-    /// 刷新 token（POST {auth_base}/refresh）。
-    pub async fn refresh(&self, refresh_token: &str) -> Result<(String, String)> {
-        let url = format!("{}/refresh", self.auth_base);
-        let body = serde_json::to_vec(&json!({ "refresh_token": refresh_token }))?;
-        let (status, data) = self
+    /// 密码重登（POST {auth_base}/login_with_password）：手机号与密码字段 AES-128-CFB 加密。
+    ///
+    /// 成功返回 `(access_token, refresh_token)`。失败分两类：`Rejected`（凭据被拒，账号状态要记错并退避）
+    /// 与 `Transient`（超时、网络、5xx、解析失败，不改账号状态）。
+    pub async fn login_with_password(
+        &self,
+        phone: &str,
+        password: &str,
+    ) -> Result<(String, String), LoginError> {
+        let url = format!("{}/login_with_password", self.auth_base);
+        let body = serde_json::to_vec(&json!({
+            "nation_code": "86",
+            "phone": crate::crypto::encrypt_field(phone),
+            "password": crate::crypto::encrypt_field(password),
+        }))
+        .map_err(|e| LoginError::Transient(format!("序列化登录请求失败：{}", e)))?;
+        let login_referer = format!("{}/login", self.origin);
+        let extra = BTreeMap::from([
+            ("Origin", self.origin.as_str()),
+            ("Referer", login_referer.as_str()),
+        ]);
+        let (status, data) = match self
             .do_json(
                 Method::POST,
                 url,
                 Some(body),
                 None,
-                &BTreeMap::new(),
-                self.refresh_timeout,
+                &extra,
+                self.login_timeout,
                 MAX_ERROR_BYTES,
             )
-            .await?;
-        if !status.is_success() {
-            return Err(anyhow!(
-                "刷新 token 失败：HTTP {}: {}",
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => return Err(LoginError::Transient(format!("登录请求失败：{}", e))),
+        };
+        if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+            return Err(LoginError::Rejected(format!(
+                "登录被拒：HTTP {}: {}",
                 status.as_u16(),
                 json_message(&data)
-            ));
+            )));
         }
-        let v: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
-        if let Some(code) = v.get("code").and_then(|c| c.as_i64()) {
-            if code != 0 {
-                return Err(anyhow!(
-                    "刷新 token 失败：code={} message={}",
-                    code,
-                    v.get("message").and_then(|m| m.as_str()).unwrap_or("")
-                ));
-            }
+        if status.as_u16() >= 500 {
+            return Err(LoginError::Transient(format!(
+                "登录请求失败：HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() {
+            return Err(LoginError::Rejected(format!(
+                "登录被拒：HTTP {}: {}",
+                status.as_u16(),
+                json_message(&data)
+            )));
+        }
+        let v: Value = match serde_json::from_slice(&data) {
+            Ok(v) => v,
+            Err(e) => return Err(LoginError::Transient(format!("解析登录响应失败：{}", e))),
+        };
+        let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+        if code != 0 {
+            return Err(LoginError::Rejected(format!(
+                "登录被拒：code={} message={}",
+                code,
+                v.get("message").and_then(|m| m.as_str()).unwrap_or("")
+            )));
         }
         let access = v
             .get("data")
@@ -230,7 +284,7 @@ impl Upstream {
             .unwrap_or("")
             .to_string();
         if access.is_empty() {
-            return Err(anyhow!("刷新 token 失败：上游未返回 access_token"));
+            return Err(LoginError::Rejected("登录被拒：上游未返回 access_token".into()));
         }
         let refresh = v
             .get("data")
@@ -310,45 +364,6 @@ impl Upstream {
             if code != 0 {
                 return Err(anyhow!(
                     "查询订阅失败：code={} message={}",
-                    code,
-                    v.get("message").and_then(|m| m.as_str()).unwrap_or("")
-                ));
-            }
-        }
-        Ok(v.get("data").cloned().unwrap_or(Value::Null))
-    }
-
-    /// 触发每日积分发放（GET {origin}/api/web/office/v3/setting_info）。
-    pub async fn claim_daily_grant(&self, token: &str) -> Result<Value> {
-        let url = format!("{}/api/web/office/v3/setting_info", self.origin);
-        let extra = BTreeMap::from([
-            ("X-Client-Platform", "desktop-windows"),
-            ("X-Client-Version", "v1.0.0"),
-            ("X-Raccoon-Language", "zh"),
-        ]);
-        let (status, data) = self
-            .do_json(
-                Method::GET,
-                url,
-                None,
-                Some(token),
-                &extra,
-                self.balance_timeout,
-                MAX_CATALOG_BYTES,
-            )
-            .await?;
-        if !status.is_success() {
-            return Err(anyhow!(
-                "触发每日积分发放失败：HTTP {}: {}",
-                status.as_u16(),
-                json_message(&data)
-            ));
-        }
-        let v: Value = serde_json::from_slice(&data).unwrap_or(Value::Null);
-        if let Some(code) = v.get("code").and_then(|c| c.as_i64()) {
-            if code != 0 {
-                return Err(anyhow!(
-                    "触发每日积分发放失败：code={} message={}",
                     code,
                     v.get("message").and_then(|m| m.as_str()).unwrap_or("")
                 ));

@@ -6,7 +6,7 @@
 
 Rust 实现，参考 Go 版 [haoxinyu1/xiaohuanxiong2api](https://github.com/haoxinyu1/xiaohuanxiong2api) 的接口契约。
 
-**与参考项目的主要差异：账号以「多份认证 JSON」为单位导入，并可在面板上手动切换当前使用的账号。**
+**与参考项目的主要差异：多账号导入（认证 JSON / JSONL），按 `X-Session-Id` 做会话粘性分配，token 失效用手机号 + 密码重登，每日签到由 Python 脚本过滑块领取。**
 
 > **免责声明**：本项目为个人学习与自用工具，与商汤科技（SenseTime）没有任何关系，非官方、未获授权。
 > 请自行确保使用方式符合上游服务条款与当地法律法规。
@@ -64,12 +64,15 @@ data/
 | `{"phone": "...", "authorization": {"access_token": "..."}}` | 标准认证配置（推荐） |
 | `{"access_token": "...", ...}` | 顶层 access_token |
 | `{"accounts": [ {...}, {...} ]}` | 一个文件里放多个账号 |
+| JSONL：每行一个 `{"nickname":"…","credential":{"phone":"…","password":"…","access_token":"…"}}` | 账号列表；id 按行号为 `n0, n1, …`（与 Linux 账号池命名一致，`pool_exclude_ids` 默认排除 `n0`、`n1`） |
 
 解析规则：
 
 - `authorization.access_token` → 聊天请求的 `Authorization: Bearer`
-- `authorization.refresh_token`（可选）→ 临期/401 时自动刷新并回写
-- `phone` → 账号 id（`acct-<数字>`）与显示名
+- `phone` + `password` → token 为空 / 临期 / 被拒时自动用密码重登（上游没有可用的 refresh）。**只有 `phone` + `password` 也能导入**，token 由首次重登获得
+- `authorization.refresh_token`（可选）→ 原样保留（签到脚本写入 cookie），不再用于续期
+- `password` → **明文保存在 `data/accounts.json`**（已被 `.gitignore` 忽略），接口与日志都不回显；请收紧 `data/` 目录权限
+- `phone` → 账号 id（`acct-<数字>`）与显示名；日志里手机号脱敏为 `前 3 位****后 4 位`
 - `points` → 面板里展示的积分快照
 - 其余未知字段 → 原样保留，回写账号池时不丢
 - `expires_at` / `user_id` → 缺省时从 JWT 的 `exp` / `sub` 解析
@@ -82,7 +85,7 @@ cargo run --release -- --config config.json
 bin\xhx2api-rs.exe --config config.json
 ```
 
-启动日志里看到「生效配置：监听=… 策略=… 账号=…/… 可用=… 目录扫描=…」即启动成功。
+启动日志里看到「生效配置：监听=… 账号=…/… 可用=… 冷却=… 目录扫描=…」即启动成功。
 
 ### 4. 验证
 
@@ -105,40 +108,39 @@ start http://127.0.0.1:3066/admin
 
 ---
 
-## 多账号导入与手动切换
+## 多账号导入与会话粘性分配
 
-这是本实现相对参考项目的主要扩展。账号以「一份认证 JSON = 一个账号」为单位管理。
+账号以「一份认证 JSON = 一个账号」为单位管理；JSONL 则是「一行 = 一个账号」。
 
 ### 导入方式（三选一）
 
-1. **目录导入**：把多份 `*.json` 放进 `data/accounts/`，启动时自动扫描；面板点「扫描目录」可随时重扫。
+1. **目录导入**：把多份 `*.json`（或一个 `.json` / `.jsonl` 账号列表）放进 `data/accounts/`，启动时自动扫描；面板点「扫描目录」可随时重扫。
 2. **面板上传**：面板顶部「选择 JSON 文件（可多选）」→ 一次导入多份。
-3. **粘贴导入**：把 JSON 文本粘到输入框 → 导入。
+3. **粘贴导入**：把 JSON / JSONL 文本粘到输入框 → 导入。
 
 导入后每个账号会被**逐个验证**：用它的 token 只读打一次上游模型目录，返回上游状态码与模型条数。
 （`accounts.verify_on_import=false` 可关闭。）
 
-### 手动切换
+### 选号规则（hub 语义）
+
+- 请求带 **`X-Session-Id`** 请求头，或 OpenAI 请求体带 **`user`** 字段（`/v1/messages` 只认请求头）时，
+  同一 session id **恒拿同一账号**，直到映射自首次绑定起满 `accounts.session_ttl_seconds`（默认 7 天）过期。
+- 新 session 分给**池内绑定数最少**的可用账号（并列取池顺序靠前的）。映射保存在 `data/sessions.json`。
+- 不带 session id 的请求在池内可用账号间**纯轮询**，不建映射、不计入绑定数。
+- 账号不可用（禁用、冷却、重登退避）时该 session 下次请求改绑；401（重登后仍 401）、429、重登失败会解除绑定；
+  5xx / 网络错误只换号重试，不解绑。
+- 「池内」= 启用 + `in_pool` + 不在 `accounts.pool_exclude_ids` 里。面板「账号池」的「移出池 / 加入池」按钮切换 `in_pool`
+  （`PATCH /admin/api/accounts/{id} {"in_pool": false}`）。
+- session id 由客户端自报、不做鉴权，只是路由提示。
 
 面板「账号池」表格的**操作**列：
 
 | 按钮 | 作用 |
 |---|---|
-| **切换** | 把该账号设为当前使用的账号（`POST /admin/api/accounts/{id}/activate`） |
-| **取消切换** | 回到自动选号（`POST /admin/api/accounts/select {"id": null}`） |
+| **移出池 / 加入池** | 该账号是否参与轮转（`PATCH /admin/api/accounts/{id}` 的 `in_pool`） |
 | **测试** | 用该账号 token 只读打一次上游目录 |
 | **禁用 / 启用** | 临时下线该账号 |
 | **删除** | 移除该账号 |
-
-选中状态持久化在 `data/active.json`，重启后仍然生效。
-
-### 选号策略（`accounts.strategy`）
-
-| 值 | 行为 |
-|---|---|
-| `manual`（默认） | **只用手动选中的账号**；选中账号被禁用/冷却/无 token 时回退到其它可用账号，保证服务不中断 |
-| `round_robin` | 在可用账号间轮转 |
-| `priority` | 按 `priority` 升序（数值越小越优先） |
 
 ---
 
@@ -158,12 +160,13 @@ start http://127.0.0.1:3066/admin
 | 键 | 默认值 | 含义 |
 |---|---|---|
 | `llm_base` | `"https://xiaohuanxiong.com/api/web/llm/v2"` | LLM 网关基址（chat、模型目录）。 |
-| `auth_base` | `"https://xiaohuanxiong.com/api/web/auth/v1"` | 鉴权基址（token 刷新、订阅信息）。 |
+| `auth_base` | `"https://xiaohuanxiong.com/api/web/auth/v1"` | 鉴权基址（密码重登、订阅信息）。 |
 | `points_base` | `"https://xiaohuanxiong.com/api/web/points/v1"` | 积分基址（余额、账单）。 |
 | `origin` | `"https://xiaohuanxiong.com"` | 主站 origin（签到与账单接口挂在这里）。 |
 | `connect_timeout_seconds` | `30` | TCP 建连超时（秒）。 |
 | `response_header_timeout_seconds` | `120` | 等待响应头超时（秒）。 |
-| `refresh_timeout_seconds` | `30` | 刷新 token 超时（秒）。 |
+| `login_timeout_seconds` | `20` | 密码重登超时（秒）。 |
+| `refresh_timeout_seconds` | — | **已废弃**，仅为兼容旧配置保留，不再生效。 |
 | `catalog_timeout_seconds` | `10` | 拉取模型目录超时（秒）。 |
 | `balance_timeout_seconds` | `20` | 查询积分/余额超时（秒）。 |
 | `bills_timeout_seconds` | `25` | 账单核对超时（秒，签到用）。 |
@@ -175,14 +178,18 @@ start http://127.0.0.1:3066/admin
 
 | 键 | 默认值 | 含义 |
 |---|---|---|
-| `file` | `"./data/accounts.json"` | 账号池状态文件（token、运行期状态）。 |
+| `file` | `"./data/accounts.json"` | 账号池状态文件（token、密码、运行期状态）。 |
 | `dir` | `"./data/accounts"` | 认证 JSON 配置目录（启动时扫描 `*.json`）。 |
-| `active_file` | `"./data/active.json"` | 手动选中的账号（持久化）。 |
-| `strategy` | `"manual"` | `manual` / `round_robin` / `priority`。 |
-| `refresh_margin_seconds` | `300` | 过期前多久主动刷新 token（秒）。 |
-| `cooldown_seconds` | `600` | 上游 429/5xx 后该账号的冷却时长（秒）。 |
+| `sessions_file` | `"./data/sessions.json"` | 会话 → 账号映射文件。 |
+| `session_ttl_seconds` | `604800` | 会话映射有效期（秒），自首次绑定起算。 |
+| `pool_exclude_ids` | `["n0","n1"]` | 不进轮转池的账号 id。 |
+| `relogin_margin_seconds` | `3600` | token 剩余不足这么久时，使用前先密码重登（秒）。 |
+| `nightly_relogin_margin_seconds` | `604800` | 维护任务：token 剩余不足这么久就重登（秒，含池外账号）。 |
+| `maintenance_seconds` | `21600` | 维护任务间隔（秒）：清理过期会话 + 临期重登；`0` = 关闭。 |
+| `login_backoff_seconds` | `1800` | 密码登录被拒后的退避时长（秒）。 |
+| `active_file` / `strategy` / `refresh_margin_seconds` / `refresh_on_401` | — | **已废弃**，仅为兼容旧配置保留（启动时有一条 warn），不再生效。 |
+| `cooldown_seconds` | `600` | 上游 429 后该账号的冷却时长（秒）。 |
 | `max_attempts` | `3` | 一次客户端请求最多尝试几个不同账号。 |
-| `refresh_on_401` | `true` | 收到 401 时强制刷新同账号并重试一次。 |
 | `verify_on_import` | `true` | 导入后自动打一次上游目录验证 token。 |
 | `points_refresh_seconds` | `300` | 积分自动刷新间隔（秒）；`0` = 不自动刷新，只在面板手动刷新。 |
 
@@ -221,8 +228,14 @@ start http://127.0.0.1:3066/admin
 | `enabled` | `true` | 是否启用每日签到后台任务。 |
 | `time` | `"00:01"` | 每日触发时刻（本地时间 `HH:MM`）。 |
 | `on_start` | `true` | 启动时若「今天还没成功」立即补签一次。 |
-| `verify_bills` | `true` | `true` = 以「今日账单确有入账」为成功；`false` = 以触发接口 `code==0` 为成功。 |
-| `bills_limit` | `20` | 账单核对查询条数。 |
+| `python` | `"python"` | 运行签到脚本的解释器（Windows 上可写 `py` 或 python.exe 的完整路径）。 |
+| `script` | `"./scripts/claim_daily.py"` | 签到脚本路径。 |
+| `chrome_path` | `""` | Chrome 可执行文件；空 = 自动探测（也支持环境变量 `XHX_CHROME_PATH`）。 |
+| `user_agent` | `""` | 签到浏览器 UA；空 = 按平台取真实桌面 Chrome。 |
+| `timeout_seconds` | `2400` | 签到脚本整体超时（秒），超时杀掉子进程。 |
+| `workdir` | `""` | 签到脚本工作目录；空 = 服务当前目录。 |
+| `bills_limit` | `20` | 「上游积分消费」账单查询条数。 |
+| `verify_bills` / `spacing_ms` | — | **已废弃**，仅为兼容旧配置保留，不再生效。 |
 | `retry_interval_minutes` | `30` | 当天失败后的重试间隔（分钟）。 |
 | `max_attempts_per_day` | `5` | 当天最多尝试次数（含首次）。 |
 | `history_file` | `"./data/checkin.json"` | 签到历史文件。 |
@@ -241,23 +254,21 @@ start http://127.0.0.1:3066/admin
 | POST | `/v1/chat/completions` | `api_key` | 聊天补全（OpenAI 形状），支持流式/非流式、思维链、function calling、图片输入。 |
 | POST | `/v1/messages` | `api_key` | **Anthropic Messages API 兼容端点**，支持流式/非流式、图片、工具调用。鉴权同时接受 `Authorization: Bearer` 与 `x-api-key`。 |
 | GET | `/admin`、`/admin/` | `admin.api_key` | 内嵌管理面板 HTML。 |
-| GET | `/admin/api/status` | `admin.api_key` | 版本、运行时长、账号/模型统计、当前选中账号。 |
+| GET | `/admin/api/status` | `admin.api_key` | 版本、运行时长、账号/模型统计。 |
 | GET | `/admin/api/accounts` | `admin.api_key` | 账号池快照（不含完整 token，只有尾 4 位）。 |
 | POST | `/admin/api/accounts/import` | `admin.api_key` | **multipart** 上传一份或多份认证 JSON。 |
 | POST | `/admin/api/accounts/import_json` | `admin.api_key` | 粘贴 JSON 导入：`{"content":"…"}` 或 `{"files":[{"name":…,"content":…}]}`。 |
-| POST | `/admin/api/accounts/select` | `admin.api_key` | 手动切换：`{"id":"acct-xxx"}`；`{"id":null}` 取消。 |
-| POST | `/admin/api/accounts/{id}/activate` | `admin.api_key` | 手动切换到指定账号。 |
 | POST | `/admin/api/accounts/scan` | `admin.api_key` | 重新扫描 `accounts.dir`。 |
 | GET | `/admin/api/accounts/balance` | `admin.api_key` | 实时拉取每账号积分与钱包明细，并回写账号池（面板「刷新积分」按钮即调它）。 |
 | POST | `/admin/api/accounts/{id}/test` | `admin.api_key` | 用该账号 token 只读打一次上游目录。 |
-| PATCH | `/admin/api/accounts/{id}` | `admin.api_key` | 更新 `name`/`phone`/`priority`/`enabled`/`access_token`/`refresh_token`。 |
+| PATCH | `/admin/api/accounts/{id}` | `admin.api_key` | 更新 `name`/`phone`/`priority`/`enabled`/`access_token`/`refresh_token`/`in_pool`。 |
 | DELETE | `/admin/api/accounts/{id}` | `admin.api_key` | 删除账号。 |
 | GET | `/admin/api/models` | `admin.api_key` | 模型目录条目。 |
 | GET | `/admin/api/requests?limit=N` | `admin.api_key` | 最近 N 条请求日志。 |
 | GET | `/admin/api/stats` | `admin.api_key` | 用量统计：总量、按模型、按账号、近 24 小时分桶（口径=进程内请求日志缓冲）。 |
 | GET | `/admin/api/usage/bills?limit=N` | `admin.api_key` | 各账号最近的上游积分账单（真实扣费记录），默认条数取 `checkin.bills_limit`。 |
 | GET | `/admin/api/checkin` | `admin.api_key` | 每账号的签到状态与历史。 |
-| POST | `/admin/api/checkin/run` | `admin.api_key` | 立即触发一次签到。 |
+| POST | `/admin/api/checkin/run` | `admin.api_key` | 立即触发一次签到；已有一轮在运行时返回 **409**。 |
 | GET | `/admin/api/apiconf` | `admin.api_key` | 对外接入信息：Base URL、token、模型列表、端点清单（面板「API 配置」页签的数据源）。 |
 | POST | `/admin/api/apikey` | `admin.api_key` | `{"action":"generate"｜"set"｜"disable"}`，生成/设置/关闭客户端 token，立即生效并写回 `config.json`。 |
 
@@ -384,12 +395,32 @@ curl -s -H "Content-Type: application/json" -H "Authorization: Bearer <api_key>"
 
 ## 每日签到
 
-小浣熊每天会给账号发放一次「每日积分」。本服务内置签到任务，替账号领取这笔积分：
+小浣熊每天会给账号发放一次「每日积分」，但要在网页上点「领取积分」并通过**阿里云滑块**。
+本服务只负责调度，领取动作交给 `scripts/claim_daily.py`（Playwright + 有头 Chrome）：
 
 - 触发时机：进程启动时若「今天还没成功」立即补签 → 每天 `checkin.time` → 当天失败后按 `retry_interval_minutes` 重试。
-- 每个账号**每天最多成功一次**（靠 `data/checkin.json` 幂等判定）。
-- `verify_bills=true` 时，以「当日账单确有正数入账」为成功判据。
+- 每个账号**每天最多成功一次**（靠 `data/checkin.json` 幂等判定）；调度与面板「立即签到」不会同时跑两轮。
+- 运行时 Rust 先确保各账号 token 可用（临期自动重登），再把账号清单（id、手机号、access_token、refresh_token）
+  **经 stdin** 传给 `python scripts/claim_daily.py --stdin`（不落临时文件、不进命令行）。
+- 脚本先对所有账号查 `setting_info`：已领取的记 `already`；**全部已领则不启动浏览器**。
+  有可领账号才打开 Chrome，每账号一个独立 context，注入 `raccoon_token` cookie，点「领取积分」→ 拖滑块，
+  失败整页刷新重来，最多 8 次。
+- 每账号一行 `XHX_RESULT {"id","status","granted","detail"}`；`claimed` / `already` 记成功，其余记失败等重试。
+  跑完自动刷新积分，面板立即更新。
 - 结果写入日志（`[Checkin] 账号 <id> 今日积分 +300`），面板「每日签到」表可查看。
+
+**Windows 前置条件**
+
+1. 安装 Python 3，并 `pip install playwright`（脚本只用 `sync_api`，不需要 `playwright install` 下载浏览器）。
+2. 本机要有 Chrome（默认自动探测；装在别处时设 `checkin.chrome_path` 或环境变量 `XHX_CHROME_PATH`）。
+3. `python` 不在 `PATH` 时，把 `checkin.python` 设为解释器完整路径。
+4. 服务必须跑在**已登录用户的桌面会话**里：有头 Chrome 要显示滑块页面，不能以「不管用户是否登录」的计划任务运行。
+
+单独试跑脚本（stdin 传账号清单）：
+
+```powershell
+'[{"id":"n2","phone":"...","access_token":"...","refresh_token":""}]' | python scripts\claim_daily.py --stdin
+```
 
 ---
 
@@ -398,9 +429,14 @@ curl -s -H "Content-Type: application/json" -H "Authorization: Bearer <api_key>"
 ### 常见问题
 
 **401 反复出现**
-说明 `access_token` 失效且自动刷新没成功。看面板账号池的「最近错误」：若 `authorization.refresh_token` 缺失，
-程序无法自动刷新，需要重新导入一份带 `refresh_token` 的认证 JSON。
-同一个账号不要同时被两个反代/客户端刷新（两边用旧 `refresh_token` 会互相顶掉）。
+说明 `access_token` 失效且密码重登没成功。看面板账号池的「最近错误」：
+- 「没有手机号 + 密码无法重登」→ 重新导入一份带 `phone` + `password` 的配置；
+- 「密码重登被拒」→ 密码错误或账号被封，账号会退避 `login_backoff_seconds`（默认 30 分钟）后再试；
+- 「密码重登暂时失败」→ 网络 / 上游故障，不改账号状态，下次请求自动重试。
+
+**签到一直失败**
+看日志里 `[Checkin] 脚本：` 开头的行。常见：没装 Playwright（`pip install playwright`）、找不到 Chrome
+（设 `checkin.chrome_path`）、服务不在交互式桌面会话里（滑块页面起不来）、滑块连续 8 次没过（等下一次重试或次日再签）。
 
 **429（限流）**
 上游对该账号限流，服务会把账号冷却 `accounts.cooldown_seconds` 秒并自动换下一个账号。
@@ -493,10 +529,12 @@ src/
 ├── main.rs          # 启动、装配依赖、托盘图标、优雅退出
 ├── config.rs        # 配置解析（含 JSONC 去注释）+ 校验
 ├── account.rs       # 认证 JSON 解析、账号结构、未知字段保留
-├── pool.rs          # 账号池：导入/切换/选号/刷新单飞/冷却
-├── upstream.rs      # 上游 HTTP：chat / model_catalog / refresh / balance / bills
+├── pool.rs          # 账号池：导入/会话粘性选号/密码重登单飞/冷却
+├── sessions.rs      # 会话 → 账号映射（data/sessions.json，原子写）
+├── crypto.rs        # 登录字段加密（AES-128-CFB）
+├── upstream.rs      # 上游 HTTP：chat / model_catalog / login_with_password / balance / bills
 ├── catalog.rs       # 模型目录缓存（内存 TTL + 持久化文件）
-├── checkin.rs       # 每日签到（历史落盘 + 后台调度）
+├── checkin.rs       # 每日签到（调度 + 子进程调 Python 脚本 + 历史落盘）
 ├── jwt.rs           # JWT 解析（exp / user_id，不验签）
 ├── logx.rs          # 日志
 ├── logbuf.rs        # 最近请求环形缓冲
@@ -511,6 +549,7 @@ src/
     ├── admin.rs     # /admin/api/*
     └── panel.rs     # /admin
 scripts/
+├── claim_daily.py   # 签到脚本（Playwright + 有头 Chrome，过阿里云滑块领每日积分）
 ├── build.ps1        # 构建脚本（环境体检 + 编译 + 部署 + 打包 + 重启）
 └── build.cmd        # 双击入口
 ```
@@ -578,7 +617,8 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 
 ### 仓库里不包含任何账号凭据
 
-认证 JSON 里含有 `access_token` / `refresh_token`，属于个人凭据，**不会随代码入库**。
+认证 JSON 与 `data/accounts.json` 里含有 `access_token` / `refresh_token` / 登录密码（明文），属于个人凭据，**不会随代码入库**。
+建议收紧 `data/` 的 NTFS 权限；管理接口与日志都不回显密码，日志里的手机号已脱敏。
 仓库里只有 `config.example.json` 这份配置模板；`data/`（账号 JSON 与账号池状态）、
 `logs/`、`config.json`、`bin/` 都在 `.gitignore` 里。
 
@@ -586,7 +626,7 @@ cargo +stable-x86_64-pc-windows-gnu build --release
 
 1. 在小浣熊网页端/桌面端重新登录，导出认证 JSON；
 2. 放进 `data/accounts/` 目录，或直接在管理面板里上传/粘贴导入；
-3. 面板「账号与状态」页签里导入成功后，点「切换」指定要用的账号。
+3. 面板「账号与状态」页签里导入成功后即可使用；需要固定会话账号时给客户端加 `X-Session-Id` 请求头。
 
 如果导入的 `access_token` 已被上游拒绝，会看到：
 
@@ -596,6 +636,6 @@ HTTP 401  {"biz_code":"AUTH_AUTHORIZATION_VERIFY_FAILED","code":200003,
 ```
 
 这是**令牌本身失效**（带与不带 `X-Client-*` 请求头都一样），不是本实现的请求格式问题；
-若该 JSON 里也没有 `refresh_token` 就无法自动续期，需要重新导出一份。
+账号带 `phone` + `password` 时会自动密码重登换新 token，否则需要重新导出一份认证 JSON。
 在此之前，`/v1/chat/completions` 会把上游 401 正确包装成 502 + OpenAI 错误信封返回，
 并在面板「最近错误」里记下原因。

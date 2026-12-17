@@ -102,7 +102,9 @@ pub async fn handle_messages(
     }));
     let started = Instant::now();
 
-    match dispatch(&st, upstream_body, &entry, &client_model).await {
+    // /v1/messages 请求体没有 user 字段，session id 只认 X-Session-Id 请求头。
+    let session_id = crate::server::session_id(&headers, &[]);
+    match dispatch(&st, upstream_body, &entry, &client_model, session_id.as_deref()).await {
         Ok(dispatched) => {
             let status = dispatched.resp.status();
             {
@@ -1018,7 +1020,7 @@ fn log_stream_done(st: &AnthropicSse) {
         logx::info(&format!(
             "[access] POST /v1/messages model={} account={} status={} stream=true duration_ms={} prompt={} completion={} error={}",
             snapshot.client_model,
-            snapshot.account,
+            crate::account::mask_id(&snapshot.account),
             snapshot.status,
             snapshot.duration_ms,
             snapshot.prompt_tokens,

@@ -2,7 +2,7 @@
 name = "xhx2api-rs"
 version = "0.1.0"
 edition = "2021"
-description = "商汤小浣熊 OpenAI 兼容反代（Rust 实现）：支持多份认证 JSON 导入与手动切换账号"
+description = "商汤小浣熊 OpenAI 兼容反代（Rust 实现）：支持多账号导入、会话粘性分配与密码重登"
 license = "MIT"
 
 [dependencies]
@@ -16,6 +16,9 @@ bytes = "1"
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde", "clock"] }
 anyhow = "1"
+aes = "0.8"
+cfb-mode = "0.8"
+rand = "0.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

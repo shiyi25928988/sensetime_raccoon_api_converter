@@ -21,8 +21,6 @@ pub async fn admin_status(
         "started_at": st.started_at,
         "uptime_seconds": st.uptime_seconds(),
         "listen": st.cfg.listen,
-        "strategy": st.pool.strategy(),
-        "selected": st.pool.selected().await,
         "accounts": { "total": total, "enabled": enabled, "available": available, "cooldown": cooldown },
         "models": {
             "count": st.catalog.count().await,
@@ -41,60 +39,6 @@ pub async fn admin_accounts(
 ) -> Result<Json<Value>, crate::server::ApiError> {
     crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
     Ok(Json(json!(st.pool.views().await)))
-}
-
-/// POST /admin/api/accounts/select —— 手动切换账号。
-///
-/// body: {"id": "acct-xxx"} 切到指定账号；{"id": null} 取消手动切换。
-pub async fn admin_select(
-    axum::extract::State(st): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-    body: axum::body::Bytes,
-) -> Result<Json<Value>, crate::server::ApiError> {
-    crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
-    let v: Value = serde_json::from_slice(&body).map_err(|e| {
-        crate::server::ApiError::bad_request(format!("请求体不是合法 JSON：{}", e), "invalid_json")
-    })?;
-    let id = match v.get("id") {
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Null) | None => String::new(),
-        _ => {
-            return Err(crate::server::ApiError::bad_request(
-                "id 必须是字符串或 null",
-                "invalid_id",
-            ))
-        }
-    };
-    if id.is_empty() {
-        st.pool
-            .clear_selection()
-            .await
-            .map_err(|e| crate::server::ApiError::internal(e.to_string(), "select_failed"))?;
-    } else {
-        st.pool.select(&id).await.map_err(|e| {
-            crate::server::ApiError::not_found(e.to_string(), "account_not_found")
-        })?;
-    }
-    Ok(Json(json!({
-        "ok": true,
-        "selected": st.pool.selected().await,
-        "strategy": st.pool.strategy(),
-    })))
-}
-
-/// POST /admin/api/accounts/{id}/activate —— 手动切换到指定账号（面板按钮用）。
-pub async fn admin_activate(
-    axum::extract::State(st): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
-    Path(id): Path<String>,
-) -> Result<Json<Value>, crate::server::ApiError> {
-    crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
-    st.pool.select(&id).await.map_err(|e| {
-        crate::server::ApiError::not_found(e.to_string(), "account_not_found")
-    })?;
-    Ok(Json(json!({ "ok": true, "selected": id })))
 }
 
 /// POST /admin/api/accounts/import —— 导入一个或多个认证 JSON 文件（multipart）。
@@ -621,9 +565,18 @@ pub async fn admin_checkin_run(
     axum::extract::Query(q): axum::extract::Query<HashMap<String, String>>,
 ) -> Result<Response, crate::server::ApiError> {
     crate::server::check_admin_auth(&st, &headers, q.get("key").map(|s| s.as_str()))?;
+    // 已有一轮签到在跑（调度触发或上一次点击）时不再起第二个浏览器。
+    if !st.checkin.begin_run() {
+        return Err(crate::server::ApiError::new(
+            axum::http::StatusCode::CONFLICT,
+            "签到任务正在运行中，请稍后再试",
+            "conflict_error",
+            "checkin_running",
+        ));
+    }
     let st2 = st.clone();
     tokio::spawn(async move {
-        st2.checkin.check_all().await;
+        st2.checkin.run_once().await;
     });
     Ok(Json(json!({ "ok": true, "message": "签到任务已触发" })).into_response())
 }

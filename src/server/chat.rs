@@ -94,7 +94,7 @@ pub fn finalize_log(
         logx::info(&format!(
             "[access] POST /v1/chat/completions model={} account={} status={} stream={} duration_ms={} prompt={} completion={} reasoning={} error={}",
             snapshot.client_model,
-            snapshot.account,
+            crate::account::mask_id(&snapshot.account),
             snapshot.status,
             snapshot.stream,
             snapshot.duration_ms,
@@ -108,7 +108,7 @@ pub fn finalize_log(
 
 async fn handle_chat_inner(
     st: &AppState,
-    _headers: &HeaderMap,
+    headers: &HeaderMap,
     body: Bytes,
     entry: &Arc<Mutex<RequestLog>>,
     usage: &Arc<Mutex<Usage>>,
@@ -191,7 +191,9 @@ async fn handle_chat_inner(
         crate::server::ApiError::internal(format!("序列化请求体失败：{}", e), "serialize_failed")
     })?;
 
-    let dispatched = dispatch(st, upstream_body, entry, &upstream_model).await?;
+    // session id：X-Session-Id 请求头优先，其次请求体的 user 字段。
+    let session_id = crate::server::session_id(&headers, &upstream_body);
+    let dispatched = dispatch(st, upstream_body, entry, &upstream_model, session_id.as_deref()).await?;
     let resp = dispatched.resp;
     entry.lock().unwrap().status = resp.status().as_u16();
     if stream {
@@ -204,7 +206,10 @@ async fn handle_chat_inner(
 /// 选号 → 带重试转发上游；成功时交回上游响应与所用账号。
 ///
 /// /v1/chat/completions（OpenAI 形状）与 /v1/messages（Anthropic 形状）共用这段
-/// 「选号 / 刷新 / 冷却 / 错误信封」逻辑，两种协议只在请求与响应的翻译层上不同。
+/// 「选号 / 重登 / 冷却 / 错误信封」逻辑，两种协议只在请求与响应的翻译层上不同。
+///
+/// 会话粘性：带 `session_id` 的请求恒用同一账号；401（重登后仍 401）、429 冷却、重登失败
+/// 会解除该会话的绑定，下次请求重新分配；5xx 与网络错误只换号重试，不解绑。
 pub struct Dispatched {
     pub resp: reqwest::Response,
     pub account: String,
@@ -215,6 +220,7 @@ pub async fn dispatch(
     upstream_body: Vec<u8>,
     entry: &Arc<Mutex<RequestLog>>,
     upstream_model: &str,
+    session_id: Option<&str>,
 ) -> Result<Dispatched, crate::server::ApiError> {
     let max_attempts = st.pool.max_attempts();
     let mut tried: HashMap<String, bool> = HashMap::new();
@@ -223,7 +229,7 @@ pub async fn dispatch(
     let mut attempted = false;
 
     for attempt in 0..max_attempts {
-        let account = match st.pool.pick(&tried).await {
+        let account = match st.pool.pick_for_session(session_id, &tried).await {
             Some(a) => a,
             None => break,
         };
@@ -232,7 +238,7 @@ pub async fn dispatch(
         entry.lock().unwrap().account = account.id.clone();
         logx::debug(&format!(
             "[chat] 选到账号 {}（第 {} 次尝试，model={}）",
-            account.id,
+            crate::account::mask_id(&account.id),
             attempt + 1,
             upstream_model
         ));
@@ -240,9 +246,10 @@ pub async fn dispatch(
         let token = match st.pool.token(&account.id, false).await {
             Ok(t) => t,
             Err(e) => {
-                logx::warn(&format!("[chat] 账号 {} 刷新失败：{}", account.id, e));
+                logx::warn(&format!("[chat] 账号 {} 重登失败：{}", crate::account::mask_id(&account.id), e));
+                unbind(st, session_id).await;
                 last_err = crate::server::ApiError::bad_gateway(
-                    format!("账号 {} 刷新失败：{}", account.id, e),
+                    format!("账号 {} 重登失败：{}", crate::account::mask_id(&account.id), e),
                     "token_refresh_failed",
                 );
                 last_status = StatusCode::BAD_GATEWAY;
@@ -262,8 +269,8 @@ pub async fn dispatch(
             }
         };
 
-        // 401 → 强制刷新同账号并重试一次（不计入 max_attempts）。
-        let resp = if resp.status() == StatusCode::UNAUTHORIZED && st.pool.refresh_on_401() {
+        // 401 → 强制重登同账号并重试一次（不计入 max_attempts）。
+        let resp = if resp.status() == StatusCode::UNAUTHORIZED {
             match st.pool.token(&account.id, true).await {
                 Ok(t2) => match st.upstream.chat(&t2, upstream_body.clone()).await {
                     Ok(r2) => r2,
@@ -277,10 +284,14 @@ pub async fn dispatch(
                     }
                 },
                 Err(e) => {
-                    st.pool.mark_error(&account.id, &e.to_string()).await;
-                    logx::warn(&format!("[chat] 账号 {} 强制刷新失败：{}", account.id, e));
+                    unbind(st, session_id).await;
+                    logx::warn(&format!(
+                        "[chat] 账号 {} 强制重登失败：{}",
+                        crate::account::mask_id(&account.id),
+                        e
+                    ));
                     last_err = crate::server::ApiError::bad_gateway(
-                        format!("账号 {} 强制刷新失败：{}", account.id, e),
+                        format!("账号 {} 强制重登失败：{}", crate::account::mask_id(&account.id), e),
                         "token_refresh_failed",
                     );
                     last_status = StatusCode::BAD_GATEWAY;
@@ -303,15 +314,18 @@ pub async fn dispatch(
         match status {
             StatusCode::UNAUTHORIZED => {
                 st.pool.mark_error(&account.id, "上游返回 401").await;
+                unbind(st, session_id).await;
                 last_err = build_upstream_error(status, &err_body);
                 last_status = StatusCode::BAD_GATEWAY;
                 continue;
             }
             StatusCode::TOO_MANY_REQUESTS => {
                 st.pool.cooldown(&account.id).await;
+                unbind(st, session_id).await;
                 logx::warn(&format!(
                     "[chat] 账号 {} 收到 429，进入冷却 {}",
-                    account.id, st.cfg.accounts.cooldown_seconds
+                    crate::account::mask_id(&account.id),
+                    st.cfg.accounts.cooldown_seconds
                 ));
                 last_err = build_upstream_error(status, &err_body);
                 last_status = StatusCode::TOO_MANY_REQUESTS;
@@ -377,6 +391,13 @@ pub async fn dispatch(
         &last_err.kind,
         &last_err.code,
     ))
+}
+
+/// 解除会话绑定（无会话 id 时什么也不做）：下次请求重新分配账号。
+async fn unbind(st: &AppState, session_id: Option<&str>) {
+    if let Some(sid) = session_id {
+        st.pool.sessions().unbind(sid);
+    }
 }
 
 /// 把上游错误体转成错误信封。
@@ -541,7 +562,7 @@ async fn forward_stream(
                 if st.logs.access_enabled() {
                     logx::info(&format!(
                         "[access] POST /v1/chat/completions model={} account={} status={} stream=true duration_ms={} prompt={} completion={} reasoning={} error={}",
-                        snapshot.client_model, snapshot.account, snapshot.status, snapshot.duration_ms,
+                        snapshot.client_model, crate::account::mask_id(&snapshot.account), snapshot.status, snapshot.duration_ms,
                         snapshot.prompt_tokens, snapshot.completion_tokens, snapshot.reasoning_tokens, snapshot.error
                     ));
                 }

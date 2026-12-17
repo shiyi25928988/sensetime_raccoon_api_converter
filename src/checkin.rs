@@ -1,10 +1,13 @@
-use crate::account::AccountView;
+use crate::account::mask_id;
+use crate::config::Checkin as CheckinConfig;
 use crate::logx;
 use crate::pool::Pool;
-use crate::upstream::Upstream;
 use chrono::{Local, NaiveTime};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command;
 use tokio::sync::Mutex;
 
 /// 签到历史条目。
@@ -33,66 +36,62 @@ pub struct State {
     pub accounts: std::collections::HashMap<String, AccountState>,
 }
 
+/// 签到：Rust 只负责调度、每日幂等与历史落盘；真正领积分（过滑块）由 Python 脚本完成。
 pub struct Checkin {
     pub enabled: bool,
     pub time: String,
     pub on_start: bool,
-    pub verify_bills: bool,
-    pub bills_limit: u64,
     pub retry_interval_minutes: u64,
     pub max_attempts_per_day: u64,
     pub history_file: std::path::PathBuf,
     pub history_days: u64,
-    pub spacing_ms: u64,
-    pub upstream: Arc<Upstream>,
+    /// 运行签到脚本的解释器
+    pub python: String,
+    /// 签到脚本路径
+    pub script: String,
+    /// Chrome 可执行文件路径（空 = 脚本自动探测）
+    pub chrome_path: String,
+    /// 签到浏览器 UA（空 = 脚本按平台取）
+    pub user_agent: String,
+    /// 脚本整体超时（秒）
+    pub timeout_seconds: u64,
+    /// 脚本工作目录（空 = 服务当前目录）
+    pub workdir: String,
     pub pool: Arc<Pool>,
     state: Mutex<State>,
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-fn today() -> String {
-    Local::now().format("%Y-%m-%d").to_string()
+    /// 是否有一轮签到正在进行（调度与面板「立即签到」互斥）
+    running: AtomicBool,
 }
 
 impl Checkin {
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new(
-        enabled: bool,
-        time: String,
-        on_start: bool,
-        verify_bills: bool,
-        bills_limit: u64,
-        retry_interval_minutes: u64,
-        max_attempts_per_day: u64,
-        history_file: std::path::PathBuf,
-        history_days: u64,
-        spacing_ms: u64,
-        upstream: Arc<Upstream>,
-        pool: Arc<Pool>,
-    ) -> Arc<Checkin> {
+    pub async fn new(cfg: &CheckinConfig, pool: Arc<Pool>) -> Arc<Checkin> {
         let svc = Arc::new(Checkin {
-            enabled,
-            time,
-            on_start,
-            verify_bills,
-            bills_limit,
-            retry_interval_minutes,
-            max_attempts_per_day,
-            history_file,
-            history_days,
-            spacing_ms,
-            upstream,
+            enabled: cfg.enabled,
+            time: cfg.time.clone(),
+            on_start: cfg.on_start,
+            retry_interval_minutes: cfg.retry_interval_minutes,
+            max_attempts_per_day: cfg.max_attempts_per_day,
+            history_file: std::path::PathBuf::from(&cfg.history_file),
+            history_days: cfg.history_days,
+            python: cfg.python.clone(),
+            script: cfg.script.clone(),
+            chrome_path: cfg.chrome_path.clone(),
+            user_agent: cfg.user_agent.clone(),
+            timeout_seconds: cfg.timeout_seconds,
+            workdir: cfg.workdir.clone(),
             pool,
             state: Mutex::new(State::default()),
+            running: AtomicBool::new(false),
         });
         svc.load().await;
         svc
+    }
+
+    /// 占住「运行中」标志：已有签到在跑时返回 false。
+    pub fn begin_run(&self) -> bool {
+        self.running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
     }
 
     async fn load(&self) {
@@ -175,94 +174,195 @@ impl Checkin {
         }
     }
 
-    /// 触发所有启用账号的签到。
+    /// 触发所有启用账号的签到（调度入口；已有签到在跑则跳过）。
     pub async fn check_all(&self) {
-        let views = self.pool.views().await;
-        let mut first = true;
-        for v in views {
-            if !v.enabled {
-                continue;
-            }
-            if !first && self.spacing_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(self.spacing_ms)).await;
-            }
-            first = false;
-            self.check_account(&v).await;
+        if !self.begin_run() {
+            logx::info("[Checkin] 已有签到任务在运行，本次跳过");
+            return;
         }
+        self.run_once().await;
     }
 
-    async fn check_account(&self, v: &AccountView) {
+    /// 跑一轮：账号列表经 stdin 交给脚本，逐行读回结果。
+    ///
+    /// 调用前必须已通过 `begin_run()` 占住运行标志，结束时释放。
+    pub async fn run_once(&self) {
         let day = today();
+        // 今天还没成功、且尝试次数未用完的启用账号（含池外）才交给脚本。
+        let mut pending: Vec<String> = Vec::new();
         {
+            let views = self.pool.views().await;
             let mut st = self.state.lock().await;
-            let s = st.accounts.entry(v.id.clone()).or_default();
-            if s.last_date != day {
-                s.attempts_today = 0;
-                s.last_date = day.clone();
+            for v in &views {
+                if !v.enabled {
+                    continue;
+                }
+                let s = st.accounts.entry(v.id.clone()).or_default();
+                if s.last_date != day {
+                    s.attempts_today = 0;
+                    s.last_date = day.clone();
+                }
+                let already = s.history.iter().any(|h| h.date == day && h.success);
+                if already || s.attempts_today as u64 >= self.max_attempts_per_day {
+                    continue;
+                }
+                s.attempts_today += 1;
+                pending.push(v.id.clone());
             }
-            let already = s.history.iter().any(|h| h.date == day && h.success);
-            let exhausted = s.attempts_today as u64 >= self.max_attempts_per_day;
-            if already || exhausted {
-                return;
-            }
-            s.attempts_today += 1;
         }
-        let token = match self.pool.token(&v.id, false).await {
-            Ok(t) => t,
-            Err(e) => {
-                self.record_failure(&v.id, &day, &format!("刷新 token 失败：{}", e)).await;
-                return;
+        if pending.is_empty() {
+            logx::info("[Checkin] 没有需要签到的账号");
+            self.running.store(false, Ordering::SeqCst);
+            return;
+        }
+
+        // 先确保每个账号的 token 可用（为空 / 临期会自动密码重登）。
+        let mut ready: Vec<String> = Vec::new();
+        for id in &pending {
+            match self.pool.token(id, false).await {
+                Ok(t) if !t.is_empty() => ready.push(id.clone()),
+                Ok(_) => self.record_failure(id, &day, "账号没有可用 token").await,
+                Err(e) => self.record_failure(id, &day, &format!("获取 token 失败：{}", e)).await,
             }
+        }
+        if !ready.is_empty() {
+            // 账号列表只经 stdin 传给脚本：不落临时文件、不进命令行、不写日志。
+            let jobs = self.pool.checkin_jobs(&ready).await;
+            let results = self.run_script(&jobs).await;
+            let mut seen: Vec<String> = Vec::new();
+            for (id, status, granted, detail) in results {
+                seen.push(id.clone());
+                // claimed / already 都算成功；其余记失败，等重试。
+                if matches!(status.as_str(), "claimed" | "already") {
+                    self.finish_success(&id, &day, granted, &status).await;
+                } else {
+                    self.record_failure(&id, &day, &format!("{}：{}", status, detail)).await;
+                }
+            }
+            for id in &ready {
+                if !seen.iter().any(|s| s == id) {
+                    self.record_failure(id, &day, "脚本未返回该账号的结果").await;
+                }
+            }
+        }
+        self.running.store(false, Ordering::SeqCst);
+        // 跑完刷新积分，面板立即更新。
+        let results = self.pool.refresh_points().await;
+        let ok = results.iter().filter(|r| r.get("error").is_none()).count();
+        logx::info(&format!("[Checkin] 签到结束，已刷新积分：成功 {}/{} 个账号", ok, results.len()));
+    }
+
+    /// 运行签到脚本：账号列表写 stdin，逐行读 stdout 的 `XHX_RESULT`；stderr 同步读入日志
+    /// （否则管道写满会把脚本卡死）。整体超过 timeout_seconds 则杀掉子进程。
+    ///
+    /// 返回 `(账号 id, status, granted, detail)`；脚本起不来或异常退出且没有任何结果时，
+    /// 每个账号补一条失败。
+    async fn run_script(&self, jobs: &[Value]) -> Vec<(String, String, i64, String)> {
+        let ids: Vec<String> = jobs
+            .iter()
+            .filter_map(|j| j.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+            .collect();
+        let fail_all = |msg: String| -> Vec<(String, String, i64, String)> {
+            logx::warn(&format!("[Checkin] {}", msg));
+            ids.iter().map(|id| (id.clone(), "error".into(), 0, msg.clone())).collect()
         };
-        match self.upstream.claim_daily_grant(&token).await {
-            Ok(grant) => self.finish_success(v, &day, grant).await,
-            Err(e) => {
-                let msg = e.to_string();
-                if msg.contains("401") {
-                    if let Ok(t2) = self.pool.token(&v.id, true).await {
-                        if let Ok(g2) = self.upstream.claim_daily_grant(&t2).await {
-                            self.finish_success(v, &day, g2).await;
-                            return;
-                        }
+        let mut cmd = Command::new(&self.python);
+        cmd.arg(&self.script)
+            .arg("--stdin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        if !self.chrome_path.is_empty() {
+            cmd.arg("--chrome-path").arg(&self.chrome_path);
+        }
+        if !self.user_agent.is_empty() {
+            cmd.arg("--user-agent").arg(&self.user_agent);
+        }
+        if !self.workdir.is_empty() {
+            cmd.current_dir(&self.workdir);
+        }
+        let payload = serde_json::to_string(jobs).unwrap_or_else(|_| "[]".into());
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => return fail_all(format!("无法启动签到脚本（{} {}）：{}", self.python, self.script, e)),
+        };
+        let mut stdin = child.stdin.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        // stdin：写完账号列表即关闭，脚本读到 EOF 开始处理。
+        let writer = tokio::spawn(async move {
+            let _ = stdin.write_all(payload.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        });
+        let err_reader = tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                logx::info(&format!("[Checkin] 脚本：{}", line));
+            }
+        });
+        let mut out: Vec<(String, String, i64, String)> = Vec::new();
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(self.timeout_seconds.max(1));
+        let mut timed_out = false;
+        {
+            let mut lines = BufReader::new(stdout).lines();
+            loop {
+                let line = match tokio::time::timeout_at(deadline, lines.next_line()).await {
+                    Ok(Ok(Some(l))) => l,
+                    Ok(Ok(None)) | Ok(Err(_)) => break,
+                    Err(_) => {
+                        timed_out = true;
+                        break;
+                    }
+                };
+                if let Some(rest) = line.trim().strip_prefix("XHX_RESULT ") {
+                    if let Ok(v) = serde_json::from_str::<Value>(rest) {
+                        out.push((
+                            v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                            v.get("status").and_then(|x| x.as_str()).unwrap_or("error").to_string(),
+                            v.get("granted").and_then(|x| x.as_i64()).unwrap_or(0),
+                            v.get("detail").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        ));
                     }
                 }
-                self.record_failure(&v.id, &day, &format!("触发发放失败：{}", msg)).await;
             }
         }
+        if timed_out {
+            logx::warn(&format!("[Checkin] 签到脚本超过 {} 秒未结束，已终止", self.timeout_seconds));
+            let _ = child.kill().await;
+        }
+        let status = child.wait().await.ok();
+        let _ = writer.await;
+        let _ = err_reader.await;
+        // 退出码：0 全部成功、1 有失败、2 环境问题。异常退出且没有任何结果行时补失败。
+        let code = status.and_then(|s| s.code()).unwrap_or(-1);
+        if timed_out || (code != 0 && out.is_empty()) {
+            let done: Vec<String> = out.iter().map(|r| r.0.clone()).collect();
+            let msg = if timed_out {
+                format!("签到脚本超过 {} 秒未结束", self.timeout_seconds)
+            } else {
+                format!("签到脚本异常退出（exit={}），没有返回结果", code)
+            };
+            logx::warn(&format!("[Checkin] {}", msg));
+            out.extend(
+                ids.iter()
+                    .filter(|id| !done.contains(id))
+                    .map(|id| (id.clone(), "error".into(), 0, msg.clone())),
+            );
+        }
+        out
     }
 
-    async fn finish_success(&self, v: &AccountView, day: &str, _grant: Value) {
-        let mut points = 0i64;
-        let mut msg = "已触发每日积分发放".to_string();
-        if self.verify_bills {
-            let token = match self.pool.token(&v.id, false).await {
-                Ok(t) => t,
-                Err(e) => {
-                    self.record_failure(&v.id, day, &format!("账单核对失败：{}", e)).await;
-                    return;
-                }
-            };
-            let bills = match self.upstream.bills(&token, self.bills_limit).await {
-                Ok(b) => b,
-                Err(e) => {
-                    self.record_failure(&v.id, day, &format!("账单核对失败：{}", e)).await;
-                    return;
-                }
-            };
-            points = bills
-                .iter()
-                .filter(|b| b.points > 0 && b.created_at.len() >= 10 && b.created_at[..10] == *day)
-                .map(|b| b.points)
-                .sum();
-            if points <= 0 {
-                self.record_failure(&v.id, day, "今日未见积分入账").await;
-                return;
-            }
-            msg = format!("今日积分 +{}", points);
-        }
+    async fn finish_success(&self, id: &str, day: &str, granted: i64, status: &str) {
+        let msg = if status == "already" {
+            "今日积分此前已领取".to_string()
+        } else {
+            format!("今日积分 +{}", granted)
+        };
         {
             let mut st = self.state.lock().await;
-            let s = st.accounts.entry(v.id.clone()).or_default();
+            let s = st.accounts.entry(id.to_string()).or_default();
             s.last_date = day.to_string();
             s.last_success_at = now_ms();
             s.last_msg = msg.clone();
@@ -270,7 +370,7 @@ impl Checkin {
             s.history.push(HistoryEntry {
                 date: day.to_string(),
                 success: true,
-                points,
+                points: granted,
                 msg: msg.clone(),
                 at: now_ms(),
             });
@@ -281,7 +381,7 @@ impl Checkin {
             }
         }
         self.save().await;
-        logx::info(&format!("[Checkin] 账号 {} {}", v.id, msg));
+        logx::info(&format!("[Checkin] 账号 {} {}", mask_id(id), msg));
     }
 
     async fn record_failure(&self, id: &str, day: &str, reason: &str) {
@@ -305,7 +405,7 @@ impl Checkin {
             }
         }
         self.save().await;
-        logx::warn(&format!("[Checkin] 账号 {} 签到失败：{}", id, reason));
+        logx::warn(&format!("[Checkin] 账号 {} 签到失败：{}", mask_id(id), reason));
     }
 
     /// 后台调度循环。
@@ -314,8 +414,8 @@ impl Checkin {
             return;
         }
         logx::info(&format!(
-            "[Checkin] 已启用：每日 {} 执行，on_start={} verify_bills={}",
-            self.time, self.on_start, self.verify_bills
+            "[Checkin] 已启用：每日 {} 执行，on_start={}，脚本={} {}",
+            self.time, self.on_start, self.python, self.script
         ));
         if self.on_start {
             self.check_all().await;
@@ -435,4 +535,15 @@ impl Checkin {
         }
         out
     }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn today() -> String {
+    Local::now().format("%Y-%m-%d").to_string()
 }

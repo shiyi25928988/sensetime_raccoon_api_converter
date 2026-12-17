@@ -3,11 +3,13 @@ mod app;
 mod catalog;
 mod checkin;
 mod config;
+mod crypto;
 mod jwt;
 mod logbuf;
 mod logx;
 mod pool;
 mod server;
+mod sessions;
 mod tray;
 mod upstream;
 
@@ -27,6 +29,14 @@ async fn main() -> Result<()> {
         }
     };
     logx::init(&cfg.log.level, &cfg.log.file);
+
+    let deprecated = cfg.deprecated_keys();
+    if !deprecated.is_empty() {
+        logx::warn(&format!(
+            "[config] 以下配置项已废弃、不再生效（可从 config.json 删除）：{}",
+            deprecated.join("、")
+        ));
+    }
 
     logx::info(&format!(
         "版本={} 配置={}",
@@ -48,21 +58,25 @@ async fn main() -> Result<()> {
         extra_headers: cfg.upstream.extra_headers.clone(),
         request_timeout: Duration::from_secs(cfg.upstream.request_timeout_seconds),
         header_timeout: Duration::from_secs(cfg.upstream.response_header_timeout_seconds),
-        refresh_timeout: Duration::from_secs(cfg.upstream.refresh_timeout_seconds),
+        login_timeout: Duration::from_secs(cfg.upstream.login_timeout_seconds),
         catalog_timeout: Duration::from_secs(cfg.upstream.catalog_timeout_seconds),
         balance_timeout: Duration::from_secs(cfg.upstream.balance_timeout_seconds),
         bills_timeout: Duration::from_secs(cfg.upstream.bills_timeout_seconds),
     });
 
+    let sessions = std::sync::Arc::new(sessions::Sessions::load(
+        std::path::PathBuf::from(&cfg.accounts.sessions_file),
+        cfg.accounts.session_ttl_seconds,
+    ));
     let pool = pool::Pool::new(
         std::path::PathBuf::from(&cfg.accounts.file),
-        std::path::PathBuf::from(&cfg.accounts.active_file),
         std::path::PathBuf::from(&cfg.accounts.dir),
-        cfg.accounts.strategy.clone(),
-        cfg.accounts.refresh_margin_seconds,
+        sessions,
+        cfg.accounts.pool_exclude_ids.clone(),
+        cfg.accounts.relogin_margin_seconds,
+        cfg.accounts.login_backoff_seconds,
         cfg.accounts.cooldown_seconds,
         cfg.accounts.max_attempts,
-        cfg.accounts.refresh_on_401,
         cfg.upstream.verify_token,
         up.clone(),
     )
@@ -80,17 +94,7 @@ async fn main() -> Result<()> {
     .await;
 
     let chk = checkin::Checkin::new(
-        cfg.checkin.enabled,
-        cfg.checkin.time.clone(),
-        cfg.checkin.on_start,
-        cfg.checkin.verify_bills,
-        cfg.checkin.bills_limit,
-        cfg.checkin.retry_interval_minutes,
-        cfg.checkin.max_attempts_per_day,
-        std::path::PathBuf::from(&cfg.checkin.history_file),
-        cfg.checkin.history_days,
-        cfg.checkin.spacing_ms,
-        up.clone(),
+        &cfg.checkin,
         pool.clone(),
     )
     .await;
@@ -149,6 +153,24 @@ async fn main() -> Result<()> {
         });
     }
 
+    // 维护任务：清理过期会话映射，并给临期账号（含池外）密码重登。
+    if cfg.accounts.maintenance_seconds > 0 {
+        let pool2 = pool.clone();
+        let interval = cfg.accounts.maintenance_seconds;
+        let margin_ms = (cfg.accounts.nightly_relogin_margin_seconds as i64) * 1000;
+        tokio::spawn(async move {
+            loop {
+                let purged = pool2.sessions().purge();
+                let relogged = pool2.relogin_expiring(margin_ms).await;
+                logx::info(&format!(
+                    "[maint] 维护完成：清理过期会话 {} 条，临期重登成功 {} 个账号（间隔 {}s）",
+                    purged, relogged, interval
+                ));
+                tokio::time::sleep(Duration::from_secs(interval)).await;
+            }
+        });
+    }
+
     // 启动签到后台任务。
     if cfg.checkin.enabled {
         let chk2 = chk.clone();
@@ -159,9 +181,8 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&cfg.listen).await?;
     let addr = listener.local_addr()?;
     logx::info(&format!(
-        "生效配置：监听={} 策略={} 账号={}/{} 可用={} 冷却={} 目录扫描={} 模型目录={}",
+        "生效配置：监听={} 账号={}/{} 可用={} 冷却={} 目录扫描={} 模型目录={}",
         addr,
-        cfg.accounts.strategy,
         total,
         enabled,
         available,
