@@ -343,11 +343,15 @@ if (-not $SkipPackage) {
     $stage = Join-Path $env:TEMP 'xhx2api-pack'
     if (-not (Test-Path -LiteralPath $stage)) { New-Item -ItemType Directory -Path $stage | Out-Null }
     $tmpZip = Join-Path $stage 'package.zip'
+    # scripts\ 里可能有 Python 字节码缓存（__pycache__），先复制一份干净副本再打包。
+    $scriptsStage = Join-Path $stage 'scripts'
+    New-Item -ItemType Directory -Path $scriptsStage -Force | Out-Null
+    & robocopy (Join-Path $Root 'scripts') $scriptsStage /E /XD __pycache__ /NFL /NDL /NJH /NJS /NP | Out-Null
     $items = @(
         (Join-Path $Root 'src'),
         (Join-Path $Root 'bin'),
         (Join-Path $Root 'assets'),
-        (Join-Path $Root 'scripts'),
+        $scriptsStage,
         (Join-Path $Root 'Cargo.toml'),
         (Join-Path $Root 'Cargo.lock'),
         (Join-Path $Root 'README.md'),
