@@ -321,6 +321,19 @@ foreach ($d in @('libgcc_s_seh-1.dll', 'libwinpthread-1.dll')) {
         }
     }
 }
+# 签到脚本也复制到 bin\scripts\：
+# 服务的工作目录可能是 bin\（直接运行 bin\xhx2api-rs.exe 的常见场景），
+# 而 checkin.script 默认是相对路径 ./scripts/claim_daily.py，
+# 只放在根目录 scripts\ 会解析成 bin\scripts\... 找不到文件（Python 报 exit=2）。
+$scriptsSrc = Join-Path $Root 'scripts'
+$scriptsDst = Join-Path $binDir 'scripts'
+if (Test-Path -LiteralPath $scriptsSrc) {
+    if (-not (Test-Path -LiteralPath $scriptsDst)) { New-Item -ItemType Directory -Path $scriptsDst | Out-Null }
+    foreach ($ext in @('*.py', '*.ps1', '*.cmd')) {
+        Copy-Item -Path (Join-Path $scriptsSrc $ext) -Destination $scriptsDst -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host '  已把 scripts\ 复制到 bin\scripts\（工作目录=bin 时也能找到签到脚本）' -ForegroundColor Green
+}
 Write-Host '  已部署到 bin\（含运行时 DLL）' -ForegroundColor Green
 
 # ---------------------------------------------------------------- 4. 打包

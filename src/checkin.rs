@@ -63,6 +63,70 @@ pub struct Checkin {
     running: AtomicBool,
 }
 
+/// 解析签到脚本路径。
+///
+/// `checkin.script` 默认是相对路径 `./scripts/claim_daily.py`，但服务的工作目录
+/// 未必是项目根：常见部署布局是 `bin\xhx2api-rs.exe` + `scripts\claim_daily.py`，
+/// 直接按当前目录解析会变成 `bin\scripts\claim_daily.py`（不存在），
+/// Python 会以 exit=2「can't open file」退出，签到每天全部失败。这里按顺序回退：
+///   1. 配置了 `checkin.workdir` → 该目录下找；
+///   2. 服务当前工作目录下找；
+///   3. exe 同目录、exe 上一级目录下找。
+/// 全部找不到时原样返回，保留脚本自身的报错信息。
+fn resolve_script_path(script: &str, workdir: &str) -> String {
+    let p = std::path::Path::new(script);
+    if p.is_absolute() {
+        return script.to_string();
+    }
+    // 配了 workdir 时子进程会切过去，相对路径以 workdir 为基准。
+    if !workdir.trim().is_empty() {
+        let cand = std::path::Path::new(workdir).join(p);
+        if cand.exists() {
+            return cand.to_string_lossy().to_string();
+        }
+    } else if p.exists() {
+        // 没配 workdir：子进程沿用服务当前工作目录，原样保留即可。
+        return script.to_string();
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let mut bases = vec![dir.to_path_buf()];
+            if let Some(up) = dir.parent() {
+                bases.push(up.to_path_buf());
+            }
+            for base in bases {
+                let cand = base.join(p);
+                if cand.exists() {
+                    return cand.to_string_lossy().to_string();
+                }
+            }
+        }
+    }
+    script.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 当前目录能命中时原样返回，保持既有行为。
+    #[test]
+    fn relative_hit_kept_as_is() {
+        if std::path::Path::new("./Cargo.toml").exists() {
+            assert_eq!(resolve_script_path("./Cargo.toml", ""), "./Cargo.toml");
+        }
+    }
+
+    /// 找不到时原样返回，保留脚本自身的报错信息。
+    #[test]
+    fn missing_script_kept_as_is() {
+        assert_eq!(
+            resolve_script_path("./scripts/__no_such_script__.py", ""),
+            "./scripts/__no_such_script__.py"
+        );
+    }
+}
+
 impl Checkin {
     pub async fn new(cfg: &CheckinConfig, pool: Arc<Pool>) -> Arc<Checkin> {
         let svc = Arc::new(Checkin {
@@ -266,8 +330,17 @@ impl Checkin {
             logx::warn(&format!("[Checkin] {}", msg));
             ids.iter().map(|id| (id.clone(), "error".into(), 0, msg.clone())).collect()
         };
+        // 脚本路径可能是相对路径：按 workdir / 当前目录 / exe 同级与上级目录依次回退，
+        // 避免直接运行 bin\xhx2api-rs.exe 时找不到 scripts\claim_daily.py。
+        let script_path = resolve_script_path(&self.script, &self.workdir);
+        if script_path != self.script {
+            logx::info(&format!(
+                "[Checkin] 签到脚本路径回退：{} → {}",
+                self.script, script_path
+            ));
+        }
         let mut cmd = Command::new(&self.python);
-        cmd.arg(&self.script)
+        cmd.arg(&script_path)
             .arg("--stdin")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
