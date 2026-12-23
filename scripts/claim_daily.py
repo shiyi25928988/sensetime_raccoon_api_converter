@@ -8,6 +8,7 @@
     全部已领则不启动浏览器。
   - Chrome 路径：--chrome-path > 环境变量 XHX_CHROME_PATH > 按平台自动探测 > Playwright 自带浏览器。
     UA 按平台取真实桌面 Chrome；--no-sandbox 仅 Linux 加。
+  - 网络抖动（超时 / 连接重置 / 5xx）统一退避重试，单个账号异常不拖垮整批。
   - 每账号输出一行 `XHX_RESULT {"id","status","granted","detail"}`（stdout），最后一行
     `XHX_SUMMARY {...}`；进度与报错走 stderr。不打印 token，手机号脱敏。
 
@@ -99,13 +100,67 @@ def read_jobs() -> list[dict]:
     return jobs
 
 
+# 上游偶发 SSL EOF / 读超时是常态（实测 10 个账号并发查账单就能撞上），
+# 单次失败不该让账号当天被判失败，所以请求层统一做退避重试。
+NET_RETRIES = 3
+NET_BACKOFF = (0.8, 1.8, 3.5)
+
+
+def _is_transient(exc: BaseException) -> bool:
+    """判断异常值不值得重试：连接重置/超时/5xx/429 属于抖动，401/403 不重试。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code >= 500 or exc.code == 429
+    return isinstance(exc, (urllib.error.URLError, TimeoutError, OSError))
+
+
+def _reason(exc: BaseException) -> str:
+    """把异常压成一行可读原因（不含 token，便于直接写进签到历史）。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        text = f"HTTP {exc.code} {exc.reason}"
+    else:
+        text = str(exc) or type(exc).__name__
+    text = re.sub(r"(Bearer\s+)[^\s\"']+", r"\1***", text)
+    return (type(exc).__name__ + ": " + text)[:160]
+
+
+def http_json(url: str, headers: dict, timeout: int = 20, retries: int = NET_RETRIES) -> dict:
+    """带退避重试的 GET + JSON 解析。"""
+    last: BaseException | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode())
+        except Exception as e:
+            last = e
+            if not _is_transient(e) or attempt + 1 >= retries:
+                raise
+            wait = NET_BACKOFF[min(attempt, len(NET_BACKOFF) - 1)]
+            log(f"  网络抖动（{_reason(e)}），{wait:.1f}s 后重试 {attempt + 2}/{retries}")
+            time.sleep(wait)
+    raise last  # pragma: no cover
+
+
+def launch_browser(p, chrome, launch_args, retries: int = 2):
+    """启动浏览器；失败时重试一次（残留的 Chrome 进程偶发会导致首次启动失败）。"""
+    last: BaseException | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            return p.chromium.launch(headless=False, executable_path=chrome, args=launch_args)
+        except Exception as e:
+            last = e
+            if attempt + 1 >= retries:
+                break
+            log(f"  浏览器启动失败（{_reason(e)}），3 秒后重试一次")
+            time.sleep(3)
+    raise last  # pragma: no cover
+
 def api_check(token: str) -> dict:
     """用 token 查 setting_info 的 daily_point_claim（不经浏览器）。"""
     h = {"Authorization": "Bearer " + token, "Accept": "application/json",
          "X-Client-Platform": "desktop-windows", "X-Client-Version": "v1.0.0",
          "X-Raccoon-Language": "zh"}
-    r = urllib.request.urlopen(urllib.request.Request(API_SETTING, headers=h), timeout=20)
-    data = json.loads(r.read().decode())["data"]
+    data = (http_json(API_SETTING, h, timeout=20) or {}).get("data") or {}
     return data.get("daily_point_claim") or {}
 
 
@@ -199,7 +254,16 @@ def claim_one(browser, job: dict, ua: str) -> dict:
     page.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
     page.on("response", on_response)
     try:
-        page.goto(ORIGIN + "/work/home", wait_until="domcontentloaded", timeout=60000)
+        # 打开首页偶发超时 / 连接重置，重试一次再放弃。
+        for nav_try in range(2):
+            try:
+                page.goto(ORIGIN + "/work/home", wait_until="domcontentloaded", timeout=60000)
+                break
+            except Exception as e:
+                if nav_try + 1 >= 2:
+                    raise
+                log(f"  {tag} 打开首页失败（{_reason(e)}），3 秒后重试一次")
+                time.sleep(3)
         # 「今日积分待领取」弹窗是异步渲染的（要等用户设置接口回来才出现），
         # 固定等 6 秒经常赶不上，页面里就没有「领取积分」按钮了。
         # 这里显式等按钮出现，最多等 25 秒。
@@ -257,13 +321,9 @@ def main() -> int:
         jid = str(job.get("id", ""))
         try:
             st = api_check(job["access_token"])
-        except urllib.error.HTTPError as e:
-            results.append(result(jid, "failed", detail=f"预检 HTTP {e.code}"))
-            log(f"[{jid}] 预检失败：HTTP {e.code}")
-            continue
         except Exception as e:
-            results.append(result(jid, "failed", detail=f"预检失败：{type(e).__name__}"))
-            log(f"[{jid}] 预检失败：{type(e).__name__}")
+            results.append(result(jid, "failed", detail=f"预检失败：{_reason(e)}"))
+            log(f"[{jid}] 预检失败：{_reason(e)}")
             continue
         status = st.get("status")
         if status == "claimed":
@@ -297,11 +357,16 @@ def main() -> int:
     log(f"启动浏览器：chrome={chrome or '（Playwright 自带）'}")
     try:
         with sync_playwright() as p:
-            b = p.chromium.launch(headless=False, executable_path=chrome, args=launch_args)
+            b = launch_browser(p, chrome, launch_args)
             try:
                 log(f"browser: {b.version}")
                 for job in pending:
-                    res = claim_one(b, job, ua)
+                    # 单个账号出问题不能拖垮整批：异常就地收敛成该账号的失败。
+                    try:
+                        res = claim_one(b, job, ua)
+                    except Exception as e:
+                        res = result(str(job["id"]), "error", detail=f"领奖过程异常：{_reason(e)}")
+                        log(f"[{job['id']}] 领奖过程异常：{_reason(e)}")
                     results.append(res)
                     emit(res)
                     log(f"[{job['id']}] {res['status']} ({res['detail']})")
@@ -310,7 +375,7 @@ def main() -> int:
             finally:
                 b.close()
     except Exception as e:
-        log(f"环境问题：浏览器启动/运行失败：{type(e).__name__}")
+        log(f"环境问题：浏览器启动/运行失败：{_reason(e)}")
         done = {r["id"] for r in results}
         for job in pending:
             if str(job["id"]) not in done:
